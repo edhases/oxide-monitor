@@ -69,6 +69,15 @@ const TIMER_FLYOUT_GRACE_ID: usize = 2;
 const TIMER_PREVIEW_ID: usize = 3;
 /// Upper bound for live-preview latency while a 25-40 ms preview stream is running.
 const PREVIEW_COALESCE_MS: u32 = 50;
+/// One-shot timer that confirms an event-driven show/hide before it is applied.
+const TIMER_VISIBILITY_SETTLE_ID: usize = 4;
+/// How long a visibility condition must hold before the overlay actually shows/hides.
+///
+/// WinEvent-driven inputs flap: a taskbar click activates `Shell_TrayWnd` for a few dozen
+/// milliseconds, an auto-hide taskbar reports a partially slid rect during its animation.
+/// Applying those samples immediately made the widget blink; waiting for the burst to
+/// settle keeps the visible state stable and still reacts well under 0.3 s.
+const VISIBILITY_SETTLE_MS: u32 = 250;
 /// Missing from the `windows` 0.62 bindings (winuser.h value).
 const NIN_KEYSELECT: u32 = 1025;
 const WM_MOUSEHOVER: u32 = 0x02A1;
@@ -217,6 +226,32 @@ fn apply_scope(old: &Config, new: &Config) -> ApplyScope {
     }
 }
 
+/// Result of comparing the desired overlay visibility with the applied one.
+///
+/// Show/hide decisions arrive from WinEvent hooks that can fire several times inside one
+/// user action (a click activates the shell, an auto-hide taskbar animates). Only the
+/// state that is still true after [`VISIBILITY_SETTLE_MS`] is applied, so a transient
+/// sample can never make the widget flash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VisibilityDecision {
+    /// The applied state already matches the desired one; drop any pending settle.
+    Settled,
+    /// A transition is already pending; keep waiting instead of re-arming.
+    Waiting,
+    /// A new transition is needed; arm the settle timer.
+    Arm,
+}
+
+fn decide_visibility(want: bool, current: bool, settle_armed: bool) -> VisibilityDecision {
+    if want == current {
+        VisibilityDecision::Settled
+    } else if settle_armed {
+        VisibilityDecision::Waiting
+    } else {
+        VisibilityDecision::Arm
+    }
+}
+
 pub fn run(
     config: Config,
     snapshot: Arc<Mutex<Snapshot>>,
@@ -348,6 +383,7 @@ pub fn run(
         drag: None,
         pending_preview: None,
         preview_timer_armed: false,
+        visibility_settle_armed: false,
         gdi_fallback_failed: false,
         autostart: autostart_status,
         provider_config,
@@ -402,6 +438,7 @@ pub fn run(
         let _ = KillTimer(Some(hwnd), TIMER_TICK_ID);
         let _ = KillTimer(Some(hwnd), TIMER_FLYOUT_GRACE_ID);
         let _ = KillTimer(Some(hwnd), TIMER_PREVIEW_ID);
+        let _ = KillTimer(Some(hwnd), TIMER_VISIBILITY_SETTLE_ID);
     }
     state.ipc_host.shutdown();
     state.flyout.hide();
@@ -457,6 +494,8 @@ struct UiState {
     /// Latest IPC preview waiting for the coalescing timer; `None` when idle.
     pending_preview: Option<Config>,
     preview_timer_armed: bool,
+    /// Set while a WinEvent-driven show/hide waits for `VISIBILITY_SETTLE_MS`.
+    visibility_settle_armed: bool,
     /// Set after a failed GDI fallback so a broken D2D target cannot trigger a
     /// `GdiRenderer::new` attempt on every frame.
     gdi_fallback_failed: bool,
@@ -629,6 +668,12 @@ impl UiState {
 
     fn set_visible(&mut self, hwnd: HWND, visible: bool) {
         if visible {
+            debug!(
+                shown = self.shown,
+                manual_game_mode = self.manual_game_mode,
+                auto_game_hidden = self.auto_game_hidden,
+                "showing overlay"
+            );
             self.reposition(hwnd, true);
             unsafe {
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -649,6 +694,12 @@ impl UiState {
                 );
             }
         } else {
+            debug!(
+                shown = self.shown,
+                manual_game_mode = self.manual_game_mode,
+                auto_game_hidden = self.auto_game_hidden,
+                "hiding overlay"
+            );
             self.hide_flyout(hwnd);
             unsafe {
                 let _ = ShowWindow(hwnd, SW_HIDE);
@@ -1068,8 +1119,75 @@ impl UiState {
 
     fn apply_visibility(&mut self, hwnd: HWND, force: bool) {
         let want = self.should_be_visible();
-        if force || want != self.visible {
+        if force {
+            self.cancel_visibility_settle(hwnd);
             self.set_visible(hwnd, want);
+            return;
+        }
+        match decide_visibility(want, self.visible, self.visibility_settle_armed) {
+            VisibilityDecision::Settled => self.cancel_visibility_settle(hwnd),
+            VisibilityDecision::Waiting => {}
+            VisibilityDecision::Arm => {
+                if unsafe {
+                    SetTimer(
+                        Some(hwnd),
+                        TIMER_VISIBILITY_SETTLE_ID,
+                        VISIBILITY_SETTLE_MS,
+                        None,
+                    )
+                } != 0
+                {
+                    self.visibility_settle_armed = true;
+                } else {
+                    // No timer available: never leave the overlay in a stale state.
+                    self.set_visible(hwnd, want);
+                }
+            }
+        }
+    }
+
+    fn cancel_visibility_settle(&mut self, hwnd: HWND) {
+        if self.visibility_settle_armed {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_VISIBILITY_SETTLE_ID);
+            }
+            self.visibility_settle_armed = false;
+        }
+    }
+
+    /// Re-evaluate the visibility policy once the WinEvent burst is over.
+    fn on_visibility_settle_timer(&mut self, hwnd: HWND) {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_VISIBILITY_SETTLE_ID);
+        }
+        self.visibility_settle_armed = false;
+        let want = self.should_be_visible();
+        if want != self.visible {
+            self.set_visible(hwnd, want);
+        }
+    }
+
+    /// Put the overlay back on top of the (equally topmost) Windows taskbar.
+    ///
+    /// `Shell_TrayWnd` is topmost too, and activating it — which any click on the taskbar
+    /// does — raises it above every other topmost window, covering the widget. The 1 Hz
+    /// tick used to be the only repair, so the widget stayed hidden for up to a second
+    /// after a taskbar click; the foreground/taskbar hooks now restore the z-order right
+    /// away, before the next paint.
+    fn raise_above_taskbar(&mut self, hwnd: HWND) {
+        if !self.visible || self.drag.is_some() {
+            return;
+        }
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
         }
     }
 
@@ -1148,6 +1266,9 @@ impl UiState {
             );
             self.apply_visibility(hwnd, false);
         }
+        // A taskbar click activates `Shell_TrayWnd`, which Windows raises above the
+        // overlay; take the top spot back immediately instead of waiting for the tick.
+        self.raise_above_taskbar(hwnd);
     }
 
     fn on_taskbar_moved(&mut self, hwnd: HWND) {
@@ -1160,6 +1281,8 @@ impl UiState {
             // DPI must be recomputed immediately instead of waiting for the next tick.
             self.render(hwnd, true);
         }
+        // An auto-hide taskbar slides in as a topmost window and can end up above us.
+        self.raise_above_taskbar(hwnd);
     }
 
     fn on_timer(&mut self, hwnd: HWND) {
@@ -1703,6 +1826,8 @@ unsafe extern "system" fn wndproc(
                 state.on_flyout_grace_timer(hwnd);
             } else if wparam.0 == TIMER_PREVIEW_ID {
                 state.flush_pending_preview(hwnd);
+            } else if wparam.0 == TIMER_VISIBILITY_SETTLE_ID {
+                state.on_visibility_settle_timer(hwnd);
             }
             LRESULT(0)
         }
@@ -1919,6 +2044,35 @@ mod tests {
         ]);
         assert_eq!(out.len(), 1);
         assert!(matches!(out[0], CoalescedCommand::Hello));
+    }
+
+    #[test]
+    fn visibility_gate_defers_only_unsettled_transitions() {
+        // Already in the desired state: nothing to do, any pending settle is dropped.
+        assert_eq!(
+            decide_visibility(true, true, false),
+            VisibilityDecision::Settled
+        );
+        assert_eq!(
+            decide_visibility(false, false, true),
+            VisibilityDecision::Settled
+        );
+        // A new transition arms the settle timer.
+        assert_eq!(
+            decide_visibility(false, true, false),
+            VisibilityDecision::Arm
+        );
+        // Further samples inside the same burst neither re-arm nor apply anything.
+        assert_eq!(
+            decide_visibility(false, true, true),
+            VisibilityDecision::Waiting
+        );
+        // A condition that flips back before the timer fires cancels the transition,
+        // so a transient taskbar/foreground sample cannot make the widget blink.
+        assert_eq!(
+            decide_visibility(true, true, true),
+            VisibilityDecision::Settled
+        );
     }
 
     #[test]

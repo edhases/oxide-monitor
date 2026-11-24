@@ -67,6 +67,10 @@ Do not hard-code English menu/balloon strings; use `Localizer::text`.
 - `WM_TIMER` 1 s reads `Snapshot.seq`; don't render if unchanged. Reposition every 2 s.
 - `TaskbarCreated` re-adds tray icon and repositions.
 - `SHQueryUserNotificationState` hides in fullscreen; restore on exit.
+- Event-driven show/hide (foreground, taskbar move) is settled for ~250 ms before it is
+  applied, so a taskbar click or auto-hide animation cannot make the widget blink.
+- The widget lives inside the taskbar band while `Shell_TrayWnd` is topmost too: the
+  topmost z-order is re-asserted on foreground/taskbar events (not only on the 1 s tick).
 - Tray left-click shows (does not toggle); menu has Show/Hide, Flyout, localized Runtime Presets
   submenu (5 built-in presets, immediate apply + persist), Game Mode, Lock position, Task Manager,
   Settings (`oxide-settings.exe` if present next to the exe, else Notepad fallback), Open config,
