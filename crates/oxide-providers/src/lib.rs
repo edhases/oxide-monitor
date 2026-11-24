@@ -16,6 +16,9 @@
 //! seconds so its [`ProviderStatus`] stays accurate without paying the HTTP timeout on
 //! every tick.
 //!
+//! Consecutive LHM failures back off (1 s → 5 s → 15 s, reset on success): a hung
+//! server is not asked again on every tick, and its status detail says it is retrying.
+//!
 //! The reader can be reconfigured at runtime ([`ExternalSensors::reconfigure`]) so the
 //! Settings toggles take effect without restarting the monitor.
 
@@ -463,6 +466,22 @@ fn lhm_health(err: &LhmError) -> (ProviderHealth, String) {
             ProviderHealth::Stale,
             format!("LHM did not respond within {budget_ms} ms"),
         ),
+        // While a retry is pending the last real classification is kept: the user
+        // still sees "start the LHM web server" (or "did not respond"), plus the
+        // backoff state. `last` never nests, because only `poll_once` errors are
+        // recorded.
+        LhmError::Retrying {
+            failures,
+            retry_in_ms,
+            last,
+        } => {
+            let (health, detail) = lhm_health(last);
+            let seconds = (*retry_in_ms).div_ceil(1_000).max(1);
+            (
+                health,
+                format!("{detail}; retrying in {seconds} s after {failures} failed attempt(s)"),
+            )
+        }
     }
 }
 
@@ -568,6 +587,22 @@ mod tests {
             (LhmError::HttpStatus(500), ProviderHealth::Error),
             (LhmError::Malformed("empty"), ProviderHealth::Error),
             (LhmError::Timeout(500), ProviderHealth::Stale),
+            (
+                LhmError::Retrying {
+                    failures: 2,
+                    retry_in_ms: 5_000,
+                    last: Box::new(LhmError::Timeout(500)),
+                },
+                ProviderHealth::Stale,
+            ),
+            (
+                LhmError::Retrying {
+                    failures: 1,
+                    retry_in_ms: 900,
+                    last: Box::new(LhmError::NotRunning("127.0.0.1:8085".into())),
+                },
+                ProviderHealth::NotRunning,
+            ),
         ] {
             let (health, detail) = lhm_health(&error);
             assert_eq!(health, expected, "for {error}");
@@ -584,6 +619,17 @@ mod tests {
         let (health, detail) = lhm_health(&LhmError::Timeout(500));
         assert_eq!(health, ProviderHealth::Stale);
         assert!(detail.contains("500 ms"));
+
+        // A pending retry keeps the actionable hint and names the backoff.
+        let (health, detail) = lhm_health(&LhmError::Retrying {
+            failures: 3,
+            retry_in_ms: 15_000,
+            last: Box::new(LhmError::NotRunning("127.0.0.1:8085".into())),
+        });
+        assert_eq!(health, ProviderHealth::NotRunning);
+        assert!(detail.contains("127.0.0.1:8085"), "detail was {detail:?}");
+        assert!(detail.contains("retrying in 15 s"), "detail was {detail:?}");
+        assert!(detail.contains('3'), "detail was {detail:?}");
     }
 
     #[test]

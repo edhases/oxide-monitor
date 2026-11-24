@@ -12,6 +12,7 @@
 
 use std::collections::HashMap;
 use std::mem::size_of;
+use std::time::{Duration, Instant};
 
 use windows::Win32::System::Performance::{
     PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE,
@@ -28,6 +29,17 @@ const PDH_SUCCESS: u32 = 0;
 
 /// Defensive cap for the instance array; the real buffer is ~65 KB on a hybrid laptop.
 const MAX_BUFFER_BYTES: usize = 16 * 1024 * 1024;
+
+/// A failed open (early logon autostart before the GPU Engine provider is ready,
+/// driver update) is re-attempted at this cadence instead of staying disabled
+/// for the whole session. A successful open never schedules a retry.
+const RETRY_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Pure retry decision: an open may be attempted when nothing was tried yet, or
+/// when the backoff deadline after the last failure has elapsed.
+pub(crate) fn retry_due(retry_at: Option<Instant>, now: Instant) -> bool {
+    retry_at.is_none_or(|retry_at| now >= retry_at)
+}
 
 /// One parsed `GPU Engine` instance name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,6 +160,8 @@ pub(crate) struct GpuEngineQuery {
     items: Vec<PDH_FMT_COUNTERVALUE_ITEM_W>,
     collect_error_logged: bool,
     read_error_logged: bool,
+    /// Set after a failed open; `None` once the query is live.
+    retry_at: Option<Instant>,
 }
 
 // SAFETY: `PDH_HQUERY`/`PDH_HCOUNTER` are opaque process-wide handles, and this type
@@ -157,13 +171,26 @@ unsafe impl Send for GpuEngineQuery {}
 
 impl GpuEngineQuery {
     pub(crate) fn new() -> Self {
+        let mut engine = Self::disabled();
+        engine.try_open(Instant::now());
+        engine
+    }
+
+    /// Create/inherit the query and counter. Returns `true` when both exist.
+    ///
+    /// A failure schedules the next attempt ([`RETRY_INTERVAL`]); GPU load stays
+    /// empty until then instead of for the whole session.
+    fn try_open(&mut self, now: Instant) -> bool {
         let mut query = PDH_HQUERY::default();
         let status = unsafe { PdhOpenQueryW(PCWSTR::null(), 0, &mut query) };
         if status != PDH_SUCCESS {
             tracing::warn!(
-                "PDH: cannot open GPU Engine query (status 0x{status:08X}); GPU load unavailable"
+                "PDH: cannot open GPU Engine query (status 0x{status:08X}); \
+                 GPU load unavailable, retrying in {} s",
+                RETRY_INTERVAL.as_secs()
             );
-            return Self::disabled();
+            self.retry_at = Some(now + RETRY_INTERVAL);
+            return false;
         }
 
         let path: Vec<u16> = COUNTER_PATH
@@ -176,22 +203,27 @@ impl GpuEngineQuery {
         };
         if status != PDH_SUCCESS {
             tracing::warn!(
-                "PDH: cannot add GPU Engine counter (status 0x{status:08X}); GPU load unavailable"
+                "PDH: cannot add GPU Engine counter (status 0x{status:08X}); \
+                 GPU load unavailable, retrying in {} s",
+                RETRY_INTERVAL.as_secs()
             );
             unsafe { PdhCloseQuery(query) };
-            return Self::disabled();
+            self.retry_at = Some(now + RETRY_INTERVAL);
+            return false;
         }
 
         // Prime the rate counter so the first poll has a baseline sample.
         unsafe { PdhCollectQueryData(query) };
 
-        Self {
-            query,
-            counter,
-            items: Vec::new(),
-            collect_error_logged: false,
-            read_error_logged: false,
+        if self.retry_at.is_some() {
+            tracing::info!("PDH: GPU Engine counters recovered");
         }
+        self.query = query;
+        self.counter = counter;
+        self.retry_at = None;
+        self.collect_error_logged = false;
+        self.read_error_logged = false;
+        true
     }
 
     fn disabled() -> Self {
@@ -201,13 +233,17 @@ impl GpuEngineQuery {
             items: Vec::new(),
             collect_error_logged: false,
             read_error_logged: false,
+            retry_at: None,
         }
     }
 
     /// Collect a new sample and return usage keyed by adapter LUID.
     pub(crate) fn poll(&mut self) -> HashMap<u64, f32> {
         if self.query.is_invalid() || self.counter.is_invalid() {
-            return HashMap::new();
+            let now = Instant::now();
+            if !retry_due(self.retry_at, now) || !self.try_open(now) {
+                return HashMap::new();
+            }
         }
 
         let status = unsafe { PdhCollectQueryData(self.query) };
@@ -337,7 +373,8 @@ impl Drop for GpuEngineQuery {
 
 #[cfg(test)]
 mod tests {
-    use super::{aggregate_usage, parse_hex_u32, parse_instance};
+    use super::{aggregate_usage, parse_hex_u32, parse_instance, retry_due};
+    use std::time::{Duration, Instant};
 
     const LUID_A: &str = "pid_4840_luid_0x00000000_0x000104FB_phys_0_eng_0_engtype_3D";
     const LUID_B: &str = "pid_12_luid_0x00000000_0x0011B4C_phys_0_eng_1_engtype_Copy";
@@ -470,5 +507,23 @@ mod tests {
             ])
             .is_empty()
         );
+    }
+
+    #[test]
+    fn a_failed_open_schedules_the_next_attempt() {
+        let now = Instant::now();
+        // Never attempted: open immediately.
+        assert!(retry_due(None, now));
+
+        // Open failed at `now`: every tick before the deadline is skipped...
+        let retry_at = Some(now + Duration::from_secs(60));
+        assert!(!retry_due(retry_at, now));
+        assert!(!retry_due(retry_at, now + Duration::from_secs(1)));
+        assert!(!retry_due(retry_at, now + Duration::from_secs(59)));
+        // ...and the first tick after it retries exactly once.
+        assert!(retry_due(retry_at, now + Duration::from_secs(60)));
+
+        // A successful open leaves `None`, so the retry path stays off.
+        assert!(retry_due(None, now + Duration::from_secs(3600)));
     }
 }

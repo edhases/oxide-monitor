@@ -30,6 +30,25 @@ const FALLBACK_BUDGET: Duration = Duration::from_millis(200);
 /// After `/metrics` answers 404, retry it occasionally instead of every tick.
 const METRICS_RETRY: Duration = Duration::from_secs(60);
 
+/// Consecutive-failure retry delays. A hung LHM (the TCP preflight succeeds but
+/// the HTTP request never answers) used to cost the full 500 ms budget on every
+/// tick — ~86k requests/day and a visibly stretched widget refresh. Waiting
+/// 1 s, then 5 s, then 15 s keeps the UI snappy and the log quiet while still
+/// recovering automatically as soon as LHM answers again.
+const BACKOFF_SCHEDULE: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+];
+
+/// Delay before retrying after `consecutive_failures` failed requests (0 = none).
+pub(crate) fn backoff_delay(consecutive_failures: u32) -> Duration {
+    match consecutive_failures {
+        0 => Duration::ZERO,
+        failures => BACKOFF_SCHEDULE[(failures as usize - 1).min(BACKOFF_SCHEDULE.len() - 1)],
+    }
+}
+
 #[derive(Clone, Debug, Error)]
 pub(crate) enum LhmError {
     #[error("invalid LHM URL: {0}")]
@@ -46,6 +65,14 @@ pub(crate) enum LhmError {
     Malformed(&'static str),
     #[error("LHM did not respond within {0} ms")]
     Timeout(u64),
+    #[error("LHM is backing off after {failures} failed request(s); retrying in {retry_in_ms} ms")]
+    Retrying {
+        failures: u32,
+        retry_in_ms: u64,
+        /// Classification of the last real attempt, so the UI keeps its actionable
+        /// hint ("start the LHM web server") while the retry is pending.
+        last: Box<LhmError>,
+    },
 }
 
 pub(crate) struct LhmClient {
@@ -58,6 +85,12 @@ pub(crate) struct LhmClient {
     agent: ureq::Agent,
     /// Set after a 404 on `/metrics`; `/data.json` is used until the retry deadline.
     metrics_missing_until: Option<Instant>,
+    /// Failed requests since the last success (drives [`backoff_delay`]).
+    consecutive_failures: u32,
+    /// While set and in the future, no request is made at all (preflight included).
+    retry_at: Option<Instant>,
+    /// Last real error, re-reported as the cause of a pending retry.
+    last_error: Option<LhmError>,
 }
 
 impl LhmClient {
@@ -96,10 +129,57 @@ impl LhmClient {
             endpoint,
             agent,
             metrics_missing_until: None,
+            consecutive_failures: 0,
+            retry_at: None,
+            last_error: None,
         })
     }
 
+    /// Poll with consecutive-failure backoff.
+    ///
+    /// A failure records the classification and schedules the next attempt at
+    /// 1 s / 5 s / 15 s (capped); while the delay runs, [`Self::poll_once`] is not
+    /// called at all, so neither the TCP preflight nor an HTTP request happens.
     pub(crate) fn poll(&mut self) -> Result<ProviderReadings, LhmError> {
+        let now = Instant::now();
+        if let Some(retry_at) = self.retry_at
+            && now < retry_at
+        {
+            let last = self
+                .last_error
+                .clone()
+                .unwrap_or(LhmError::Timeout(REQUEST_TIMEOUT.as_millis() as u64));
+            return Err(LhmError::Retrying {
+                failures: self.consecutive_failures,
+                retry_in_ms: retry_at.duration_since(now).as_millis() as u64,
+                last: Box::new(last),
+            });
+        }
+
+        let result = self.poll_once();
+        match &result {
+            Ok(_) => {
+                self.consecutive_failures = 0;
+                self.retry_at = None;
+                self.last_error = None;
+            }
+            Err(err) => {
+                self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                self.retry_at = Some(Instant::now() + backoff_delay(self.consecutive_failures));
+                self.last_error = Some(err.clone());
+                tracing::debug!(
+                    target: "oxide_providers",
+                    failures = self.consecutive_failures,
+                    retry_ms = backoff_delay(self.consecutive_failures).as_millis(),
+                    error = %err,
+                    "LHM request failed; backing off"
+                );
+            }
+        }
+        result
+    }
+
+    fn poll_once(&mut self) -> Result<ProviderReadings, LhmError> {
         let started = Instant::now();
         // Distinguish "nothing listening" (fast, actionable) from "accepted but hung"
         // (Timeout/Stale) before spending the full HTTP budget.
@@ -608,6 +688,105 @@ lhm_fan_speed_rpm{sensorName="CPU Fan",sensorId="/intelcpu/0/fan/0",hardwareId="
             elapsed < Duration::from_millis(1500),
             "timeout waited too long: {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn backoff_schedule_grows_then_caps() {
+        assert_eq!(backoff_delay(0), Duration::ZERO);
+        assert_eq!(backoff_delay(1), Duration::from_secs(1));
+        assert_eq!(backoff_delay(2), Duration::from_secs(5));
+        assert_eq!(backoff_delay(3), Duration::from_secs(15));
+        assert_eq!(backoff_delay(4), Duration::from_secs(15));
+        assert_eq!(backoff_delay(u32::MAX), Duration::from_secs(15));
+    }
+
+    #[test]
+    fn a_failed_poll_suppresses_the_next_request_until_the_delay_elapses() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let mut client = LhmClient::new(&format!("http://{addr}/metrics")).unwrap();
+
+        // First attempt really goes out and is classified as "not running".
+        let first = client.poll().expect_err("closed port must not succeed");
+        assert!(matches!(first, LhmError::NotRunning(_)), "{first:?}");
+        assert_eq!(client.consecutive_failures, 1);
+
+        // The next ticks must return immediately, without a preflight or HTTP
+        // request, and report the pending retry with the original cause.
+        let started = Instant::now();
+        let second = client.poll().expect_err("retry must still be pending");
+        let elapsed = started.elapsed();
+        match second {
+            LhmError::Retrying {
+                failures,
+                retry_in_ms,
+                last,
+            } => {
+                assert_eq!(failures, 1);
+                assert!(retry_in_ms <= 1_000, "retry_in_ms was {retry_in_ms}");
+                assert!(matches!(*last, LhmError::NotRunning(_)));
+            }
+            other => panic!("expected Retrying, got {other:?}"),
+        }
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "the backoff path must not touch the network, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn a_successful_poll_resets_the_backoff() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            // Connection 1 is the TCP preflight (closed without a request);
+            // connection 2 carries the HTTP request.
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(500)))
+                    .ok();
+                let mut request = [0u8; 2048];
+                let Ok(read) = stream.read(&mut request) else {
+                    continue;
+                };
+                if read == 0 {
+                    continue;
+                }
+                let body = "lhm_cpu_temperature_celsius{sensorName=\"CPU Package\",\
+                            sensorId=\"/intelcpu/0/temperature/0\",hardwareId=\"/intelcpu/0\"} 55.5\n";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+
+        let mut client = LhmClient::new(&format!("http://{addr}/metrics")).unwrap();
+        // Pretend three earlier requests failed.
+        client.consecutive_failures = 3;
+        client.retry_at = None;
+        client.last_error = Some(LhmError::Timeout(500));
+
+        let readings = client
+            .poll()
+            .expect("a healthy server must reset the backoff");
+        assert_eq!(readings.cpu_temp_c, Some(55.5));
+        assert_eq!(client.consecutive_failures, 0);
+        assert!(client.retry_at.is_none());
+        assert!(client.last_error.is_none());
+
+        let _ = server.join();
     }
 
     #[test]

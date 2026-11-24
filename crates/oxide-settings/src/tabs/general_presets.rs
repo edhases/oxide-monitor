@@ -166,6 +166,12 @@ pub fn ui(
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if is_active {
                                 ui.strong(i18n.t("preset-active"));
+                                // Keep re-applying possible for the active preset.
+                                if ui.button(i18n.t("preset-reapply")).clicked()
+                                    && state.apply_preset_preview(id)
+                                {
+                                    changed = true;
+                                }
                             } else if ui.button(i18n.t("preset-apply")).clicked()
                                 && state.apply_preset_preview(id)
                             {
@@ -492,7 +498,8 @@ pub fn ui(
                 i18n.t("no")
             });
             ui.separator();
-            ui.weak(format!("rev #{}", state.generation));
+            let rev = state.generation.to_string();
+            ui.weak(i18n.t_args("field-config-revision", &[("rev", &rev)]));
         });
     });
 

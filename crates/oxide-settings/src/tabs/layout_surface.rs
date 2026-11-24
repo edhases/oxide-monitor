@@ -73,6 +73,15 @@ pub fn reset_widget_size(layout: &mut LayoutConfig) {
     layout.fit_to_taskbar = defaults.fit_to_taskbar;
 }
 
+/// Fluent key for a [`GroupStyle`] dropdown option (previously `format!("{:?}")`).
+pub fn group_style_key(style: GroupStyle) -> &'static str {
+    match style {
+        GroupStyle::None => "group-style-none",
+        GroupStyle::Pill => "group-style-pill",
+        GroupStyle::SeparatorAfter => "group-style-separator-after",
+    }
+}
+
 /// Resolve the target monitor's DPI from `HelloAck.monitors`, falling back to the window DPI
 /// in Standalone mode.
 pub fn resolve_target_monitor_dpi(
@@ -314,15 +323,23 @@ pub fn ui(
             .show(ui, |ui| {
                 // Layout mode
                 ui.label(i18n.t("field-layout-mode"));
+                let mode_key = match lay.mode {
+                    LayoutMode::FlowRows => "layout-mode-flow-rows",
+                    LayoutMode::Grid => "layout-mode-grid",
+                    LayoutMode::AbsoluteSkin => "layout-mode-absolute-skin",
+                };
                 egui::ComboBox::from_id_salt("lay_mode")
-                    .selected_text(format!("{:?}", lay.mode))
+                    .selected_text(i18n.t(mode_key))
                     .show_ui(ui, |ui| {
-                        for (val, name) in [
-                            (LayoutMode::FlowRows, "Flow rows"),
-                            (LayoutMode::Grid, "Grid"),
-                            (LayoutMode::AbsoluteSkin, "Absolute skin"),
+                        for (val, key) in [
+                            (LayoutMode::FlowRows, "layout-mode-flow-rows"),
+                            (LayoutMode::Grid, "layout-mode-grid"),
+                            (LayoutMode::AbsoluteSkin, "layout-mode-absolute-skin"),
                         ] {
-                            if ui.selectable_value(&mut lay.mode, val, name).changed() {
+                            if ui
+                                .selectable_value(&mut lay.mode, val, i18n.t(key))
+                                .changed()
+                            {
                                 changed = true;
                             }
                         }
@@ -338,15 +355,19 @@ pub fn ui(
 
                 // Fill order
                 ui.label(i18n.t("field-fill-order"));
+                let fill_key = match lay.fill_order {
+                    FillOrder::ColumnMajor => "fill-order-column-major",
+                    FillOrder::RowMajor => "fill-order-row-major",
+                };
                 egui::ComboBox::from_id_salt("lay_fill_order")
-                    .selected_text(format!("{:?}", lay.fill_order))
+                    .selected_text(i18n.t(fill_key))
                     .show_ui(ui, |ui| {
-                        for (val, name) in [
-                            (FillOrder::ColumnMajor, "Column-major (TrafficMonitor)"),
-                            (FillOrder::RowMajor, "Row-major"),
+                        for (val, key) in [
+                            (FillOrder::ColumnMajor, "fill-order-column-major"),
+                            (FillOrder::RowMajor, "fill-order-row-major"),
                         ] {
                             if ui
-                                .selectable_value(&mut lay.fill_order, val, name)
+                                .selectable_value(&mut lay.fill_order, val, i18n.t(key))
                                 .changed()
                             {
                                 changed = true;
@@ -357,15 +378,19 @@ pub fn ui(
 
                 // Column sizing
                 ui.label(i18n.t("field-col-sizing"));
+                let col_key = match lay.column_sizing {
+                    ColumnSizing::FitContent => "col-sizing-fit-content",
+                    ColumnSizing::Equal => "col-sizing-equal",
+                };
                 egui::ComboBox::from_id_salt("lay_col_sizing")
-                    .selected_text(format!("{:?}", lay.column_sizing))
+                    .selected_text(i18n.t(col_key))
                     .show_ui(ui, |ui| {
-                        for (val, name) in [
-                            (ColumnSizing::FitContent, "Fit content"),
-                            (ColumnSizing::Equal, "Equal"),
+                        for (val, key) in [
+                            (ColumnSizing::FitContent, "col-sizing-fit-content"),
+                            (ColumnSizing::Equal, "col-sizing-equal"),
                         ] {
                             if ui
-                                .selectable_value(&mut lay.column_sizing, val, name)
+                                .selectable_value(&mut lay.column_sizing, val, i18n.t(key))
                                 .changed()
                             {
                                 changed = true;
@@ -435,7 +460,7 @@ pub fn ui(
                 }
                 egui::ComboBox::from_id_salt(format!("grp_style_{i}"))
                     .width(110.0)
-                    .selected_text(format!("{:?}", g.style))
+                    .selected_text(i18n.t(group_style_key(g.style)))
                     .show_ui(ui, |ui| {
                         for val in [
                             GroupStyle::None,
@@ -443,7 +468,7 @@ pub fn ui(
                             GroupStyle::SeparatorAfter,
                         ] {
                             if ui
-                                .selectable_value(&mut g.style, val, format!("{val:?}"))
+                                .selectable_value(&mut g.style, val, i18n.t(group_style_key(val)))
                                 .changed()
                             {
                                 changed = true;
@@ -503,17 +528,23 @@ pub fn ui(
             .show(ui, |ui| {
                 // Background mode
                 ui.label(i18n.t("field-bg-mode"));
+                let bg_key = match surf.background_mode {
+                    BackgroundMode::Transparent => "bg-mode-transparent",
+                    BackgroundMode::SolidAuto => "bg-mode-solid-auto",
+                    BackgroundMode::Custom => "bg-mode-custom",
+                    BackgroundMode::HdrSafe => "bg-mode-hdr-safe",
+                };
                 egui::ComboBox::from_id_salt("surf_bg_mode")
-                    .selected_text(format!("{:?}", surf.background_mode))
+                    .selected_text(i18n.t(bg_key))
                     .show_ui(ui, |ui| {
-                        for (val, lbl) in [
-                            (BackgroundMode::Transparent, "Transparent"),
-                            (BackgroundMode::SolidAuto, "Solid auto"),
-                            (BackgroundMode::Custom, "Custom color"),
-                            (BackgroundMode::HdrSafe, "HDR-safe"),
+                        for (val, key) in [
+                            (BackgroundMode::Transparent, "bg-mode-transparent"),
+                            (BackgroundMode::SolidAuto, "bg-mode-solid-auto"),
+                            (BackgroundMode::Custom, "bg-mode-custom"),
+                            (BackgroundMode::HdrSafe, "bg-mode-hdr-safe"),
                         ] {
                             if ui
-                                .selectable_value(&mut surf.background_mode, val, lbl)
+                                .selectable_value(&mut surf.background_mode, val, i18n.t(key))
                                 .changed()
                             {
                                 changed = true;
@@ -651,7 +682,7 @@ pub fn ui(
                 if ui
                     .add(
                         egui::TextEdit::singleline(&mut bg_img)
-                            .hint_text("none")
+                            .hint_text(i18n.t("hint-none"))
                             .desired_width(240.0),
                     )
                     .changed()
@@ -704,6 +735,38 @@ mod tests {
         lay.width_mode = WidthMode::Fixed(300);
         lay.exact_physical_size = true;
         assert_eq!(effective_size_mode(&lay), SizeMode::AutoContent);
+    }
+
+    #[test]
+    fn group_style_keys_are_localized_in_uk_en_ru() {
+        let styles = [
+            GroupStyle::None,
+            GroupStyle::Pill,
+            GroupStyle::SeparatorAfter,
+        ];
+        for lang in ["uk", "en", "ru"] {
+            let i18n = SettingsI18n::new(lang);
+            for style in styles {
+                let key = group_style_key(style);
+                assert_ne!(i18n.t(key), key, "missing `{key}` in `{lang}`");
+            }
+            for key in [
+                "layout-mode-flow-rows",
+                "layout-mode-grid",
+                "layout-mode-absolute-skin",
+                "fill-order-column-major",
+                "fill-order-row-major",
+                "col-sizing-fit-content",
+                "col-sizing-equal",
+                "bg-mode-transparent",
+                "bg-mode-solid-auto",
+                "bg-mode-custom",
+                "bg-mode-hdr-safe",
+                "hint-none",
+            ] {
+                assert_ne!(i18n.t(key), key, "missing `{key}` in `{lang}`");
+            }
+        }
     }
 
     #[test]

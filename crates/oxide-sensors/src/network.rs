@@ -20,7 +20,7 @@
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
-use oxide_core::{Config, NetworkSample};
+use oxide_core::NetworkSample;
 use tracing::{debug, warn};
 use windows::Win32::Foundation::NO_ERROR;
 use windows::Win32::NetworkManagement::IpHelper::{
@@ -180,11 +180,10 @@ pub(crate) struct NetworkSampler {
 }
 
 impl NetworkSampler {
-    pub(crate) fn new(config: &Config) -> Self {
-        let requested = config
-            .general
-            .adapter
-            .as_deref()
+    /// `requested` is `general.adapter`: an alias/description (case-insensitive)
+    /// or `None` for automatic selection.
+    pub(crate) fn new(requested: Option<&str>) -> Self {
+        let requested = requested
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(ToOwned::to_owned);

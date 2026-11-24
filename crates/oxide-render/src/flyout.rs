@@ -1,20 +1,28 @@
-//! Zero-WARP, zero-thread Flyout card renderer (pure CPU antialiased 2D shapes + GDI ClearType
-//! text into a premultiplied BGRA8 `DibSurface`).
+//! Zero-WARP, zero-thread Flyout card renderer (pure CPU antialiased 2D shapes + GDI text
+//! into a premultiplied BGRA8 `DibSurface`).
 //!
 //! Because this renderer never touches Direct2D, DirectWrite, or `D3D10Warp.dll`, opening and
 //! closing the Flyout cannot expand the background widget's WARP thread pool or backing texture:
 //! dropping `FlyoutRenderer` immediately releases 100% of its DIB memory and GDI handles.
+//!
+//! ## Backdrop approximation
+//!
+//! The Flyout is a layered `UpdateLayeredWindow` window, so the DWM acrylic/mica materials do
+//! not apply to it. `FlyoutBackdrop::Acrylic` (the default) is therefore *approximated* by
+//! `card_paint`: a slightly more translucent card plus a subtle top highlight, with grayscale
+//! glyph antialiasing so ClearType subpixel fringes do not shimmer over a bright wallpaper.
+//! `FlyoutBackdrop::Solid` stays effectively opaque and keeps ClearType.
 
 use oxide_core::{
-    Config, HistoryStore, Localizer, Rgba, Snapshot, TempSource, ThemePalette, format_bytes,
-    format_speed,
+    Config, FlyoutBackdrop, HistoryStore, Localizer, Rgba, Snapshot, TempSource, ThemePalette,
+    format_bytes, format_speed,
 };
 use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Gdi::{
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER,
-    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteObject,
-    DrawTextW, FF_DONTCARE, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, SelectObject, SetBkMode,
-    SetTextColor, TRANSPARENT,
+    ANTIALIASED_QUALITY, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
+    DT_VCENTER, DeleteObject, DrawTextW, FF_DONTCARE, FONT_QUALITY, HFONT, HGDIOBJ,
+    OUT_DEFAULT_PRECIS, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::core::PCWSTR;
 
@@ -68,6 +76,8 @@ pub struct FlyoutFrame {
 
 struct GdiFontSet {
     dpi: u32,
+    /// GDI font quality the handles were created with (ClearType vs grayscale AA).
+    quality: FONT_QUALITY,
     title: HFONT,
     section: HFONT,
     body: HFONT,
@@ -77,16 +87,17 @@ struct GdiFontSet {
 }
 
 impl GdiFontSet {
-    fn new(dpi: u32) -> Result<Self, RenderError> {
+    fn new(dpi: u32, quality: FONT_QUALITY) -> Result<Self, RenderError> {
         let dpi = dpi.max(48);
-        let title = make_gdi_font(10.5, 600, dpi)?;
-        let section = make_gdi_font(8.5, 600, dpi)?;
-        let body = make_gdi_font(8.5, 400, dpi)?;
-        let body_bold = make_gdi_font(8.5, 600, dpi)?;
-        let small = make_gdi_font(7.5, 400, dpi)?;
-        let button = make_gdi_font(8.0, 500, dpi)?;
+        let title = make_gdi_font(10.5, 600, dpi, quality)?;
+        let section = make_gdi_font(8.5, 600, dpi, quality)?;
+        let body = make_gdi_font(8.5, 400, dpi, quality)?;
+        let body_bold = make_gdi_font(8.5, 600, dpi, quality)?;
+        let small = make_gdi_font(7.5, 400, dpi, quality)?;
+        let button = make_gdi_font(8.0, 500, dpi, quality)?;
         Ok(Self {
             dpi,
+            quality,
             title,
             section,
             body,
@@ -136,8 +147,14 @@ impl FlyoutRenderer {
         let dpi = input.dpi.max(48);
         let scale = dpi as f32 / 96.0;
 
-        if self.fonts.as_ref().is_none_or(|f| f.dpi != dpi) {
-            self.fonts = Some(GdiFontSet::new(dpi)?);
+        let paint = card_paint(&palette, fly.backdrop);
+
+        if self
+            .fonts
+            .as_ref()
+            .is_none_or(|f| f.dpi != dpi || f.quality != paint.glyph_quality)
+        {
+            self.fonts = Some(GdiFontSet::new(dpi, paint.glyph_quality)?);
         }
 
         let width_dip = fly.width.clamp(300, 560) as f32;
@@ -148,30 +165,20 @@ impl FlyoutRenderer {
 
         self.dib.ensure_size(width_px, height_px)?;
 
-        // Card colors (we paint straight RGB onto the DIB first so GDI ClearType blends
+        // Card colors (we paint straight RGB onto the DIB first so text AA blends
         // cleanly against the true background, then apply the rounded-card alpha mask & premultiply).
-        let card_alpha: u8 = if palette.is_dark { 244 } else { 246 };
-        let card_bg = if palette.is_dark {
-            Rgba::rgb(28, 30, 36)
-        } else {
-            Rgba::rgb(248, 249, 252)
-        };
-        let card_border = if palette.is_dark {
-            Rgba::new(255, 255, 255, 34)
-        } else {
-            Rgba::new(0, 0, 0, 30)
-        };
-        let sub_card = if palette.is_dark {
-            Rgba::new(255, 255, 255, 11)
-        } else {
-            Rgba::new(0, 0, 0, 8)
-        };
+        // `card_paint` decides alpha + glyph AA for the configured backdrop.
+        let card_alpha = paint.alpha;
+        let card_bg = paint.bg;
+        let card_border = paint.border;
+        let sub_card = paint.sub_card;
 
         let w = width_px as usize;
         let h = height_px as usize;
 
         // Fill base straight RGB (alpha will be applied in the final SDF mask pass).
         fill_solid_rgb(self.dib.pixels_mut(), card_bg);
+        fill_top_highlight(self.dib.pixels_mut(), w, h, scale, paint.top_highlight);
 
         let mut hit_zones = Vec::with_capacity(4);
         let mut text_cmds: Vec<TextCmd> = Vec::with_capacity(32);
@@ -739,6 +746,92 @@ fn fill_solid_rgb(buf: &mut [u8], c: Rgba) {
     }
 }
 
+/// How the Flyout card is painted for the configured backdrop.
+///
+/// The Flyout is a layered ULW surface, so `FlyoutBackdrop::Acrylic` cannot use real DWM
+/// acrylic/mica. It is approximated instead: lower card alpha (`< 250`) plus a subtle top
+/// highlight, and grayscale glyph AA because ClearType subpixel fringes become visible once the
+/// card is translucent over a bright wallpaper. `Solid` keeps ClearType and near-opaque alpha.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CardPaint {
+    alpha: u8,
+    bg: Rgba,
+    border: Rgba,
+    sub_card: Rgba,
+    /// Peak white-blend strength of the top highlight band; `0.0` disables it.
+    top_highlight: f32,
+    /// GDI font quality (`CLEARTYPE_QUALITY` or `ANTIALIASED_QUALITY`).
+    glyph_quality: FONT_QUALITY,
+}
+
+fn card_paint(palette: &ThemePalette, backdrop: FlyoutBackdrop) -> CardPaint {
+    let bg = if palette.is_dark {
+        Rgba::rgb(28, 30, 36)
+    } else {
+        Rgba::rgb(248, 249, 252)
+    };
+    let border = if palette.is_dark {
+        Rgba::new(255, 255, 255, 34)
+    } else {
+        Rgba::new(0, 0, 0, 30)
+    };
+    let sub_card = if palette.is_dark {
+        Rgba::new(255, 255, 255, 11)
+    } else {
+        Rgba::new(0, 0, 0, 8)
+    };
+
+    let opaque = matches!(backdrop, FlyoutBackdrop::Solid);
+    let alpha = if opaque {
+        // >= 250 keeps the card effectively opaque so ClearType is safe.
+        250
+    } else if palette.is_dark {
+        226
+    } else {
+        232
+    };
+    let glyph_quality = if alpha >= 250 {
+        CLEARTYPE_QUALITY
+    } else {
+        ANTIALIASED_QUALITY
+    };
+
+    CardPaint {
+        alpha,
+        bg,
+        border,
+        sub_card,
+        top_highlight: if opaque {
+            0.0
+        } else if palette.is_dark {
+            0.075
+        } else {
+            0.55
+        },
+        glyph_quality,
+    }
+}
+
+/// Blend a soft white band over the top of the card (a cheap "glass sheen").
+fn fill_top_highlight(buf: &mut [u8], w: usize, h: usize, scale: f32, strength: f32) {
+    if strength <= 0.0 || w == 0 || h == 0 {
+        return;
+    }
+    let band = ((14.0 * scale).round() as usize).clamp(1, h);
+    for y in 0..band {
+        let t = 1.0 - y as f32 / band as f32;
+        let a = strength * t * t;
+        if a <= 0.002 {
+            continue;
+        }
+        let alpha = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+        let col = Rgba::new(255, 255, 255, alpha);
+        for x in 0..w {
+            blend_pixel_straight(buf, w, h, x as i32, y as i32, col, 1.0);
+        }
+    }
+}
+
 #[inline]
 fn blend_pixel_straight(buf: &mut [u8], w: usize, h: usize, x: i32, y: i32, c: Rgba, cov: f32) {
     if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 || cov <= 0.002 {
@@ -1004,7 +1097,12 @@ fn apply_rounded_card_alpha_and_premultiply(
     }
 }
 
-fn make_gdi_font(size_pt: f32, weight: i32, dpi: u32) -> Result<HFONT, RenderError> {
+fn make_gdi_font(
+    size_pt: f32,
+    weight: i32,
+    dpi: u32,
+    quality: FONT_QUALITY,
+) -> Result<HFONT, RenderError> {
     let height = -((size_pt * dpi as f32 / 72.0).round() as i32).max(8);
     let face: Vec<u16> = "Segoe UI"
         .encode_utf16()
@@ -1023,7 +1121,7 @@ fn make_gdi_font(size_pt: f32, weight: i32, dpi: u32) -> Result<HFONT, RenderErr
             DEFAULT_CHARSET,
             OUT_DEFAULT_PRECIS,
             CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
+            quality,
             (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
             PCWSTR(face.as_ptr()),
         )
@@ -1225,13 +1323,61 @@ mod tests {
             assert!(hz.left >= 0 && hz.right <= frame1.width_px as i32);
             assert!(hz.top >= 0 && hz.bottom <= frame1.height_px as i32);
         }
-        // Corners outside rounded rect must have 0 alpha; center must be opaque (~244).
+        // Corners outside rounded rect must be 0 alpha; the acrylic-approx card center stays
+        // translucent but substantial (226 for the dark default theme).
         assert_eq!(pixels1[3], 0);
         let center_idx =
             ((frame1.height_px / 2) * frame1.width_px + (frame1.width_px / 2)) as usize * 4;
-        assert!(pixels1[center_idx + 3] >= 240);
+        assert!(pixels1[center_idx + 3] >= 220);
 
         let _frame2 = renderer.render(&input).unwrap();
         assert_eq!(pixels1, renderer.dib().pixels());
+    }
+
+    #[test]
+    fn card_paint_approximates_acrylic_and_keeps_solid_opaque() {
+        let dark = ThemePalette::resolve("dark", true);
+        let light = ThemePalette::resolve("light", false);
+
+        for palette in [&dark, &light] {
+            let solid = card_paint(palette, FlyoutBackdrop::Solid);
+            assert!(
+                solid.alpha >= 250,
+                "solid card must stay opaque ({})",
+                solid.alpha
+            );
+            assert_eq!(solid.glyph_quality, CLEARTYPE_QUALITY);
+            assert_eq!(solid.top_highlight, 0.0);
+
+            let acrylic = card_paint(palette, FlyoutBackdrop::Acrylic);
+            assert!(
+                acrylic.alpha < 250,
+                "acrylic approximation must be more translucent ({})",
+                acrylic.alpha
+            );
+            assert_eq!(acrylic.glyph_quality, ANTIALIASED_QUALITY);
+            assert!(acrylic.top_highlight > 0.0);
+            // Only alpha/highlight differ; base colors stay theme-consistent.
+            assert_eq!(acrylic.bg, solid.bg);
+            assert_eq!(acrylic.border, solid.border);
+        }
+    }
+
+    #[test]
+    fn top_highlight_brightens_only_the_top_band() {
+        let w = 8;
+        let h = 32;
+        let mut buf = vec![40u8; w * h * 4];
+        for px in buf.chunks_mut(4) {
+            px[3] = 255;
+        }
+        fill_top_highlight(&mut buf, w, h, 1.0, 0.5);
+        let top = buf[1] as u32; // green channel of the first row
+        let bottom = buf[((h - 1) * w) * 4 + 1] as u32;
+        assert!(
+            top > bottom,
+            "top {top} must be brighter than bottom {bottom}"
+        );
+        assert_eq!(bottom, 40, "highlight must not reach the bottom");
     }
 }

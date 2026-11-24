@@ -43,15 +43,23 @@ pub fn ui(
                 ui.end_row();
 
                 ui.label(i18n.t("field-flyout-trigger"));
+                let trigger_key = match fly.trigger {
+                    FlyoutTrigger::HoverAndClick => "flyout-trigger-hover-click",
+                    FlyoutTrigger::ClickOnly => "flyout-trigger-click-only",
+                    FlyoutTrigger::HoverOnly => "flyout-trigger-hover-only",
+                };
                 egui::ComboBox::from_id_salt("fly_trigger")
-                    .selected_text(format!("{:?}", fly.trigger))
+                    .selected_text(i18n.t(trigger_key))
                     .show_ui(ui, |ui| {
-                        for (val, lbl) in [
-                            (FlyoutTrigger::HoverAndClick, "Hover & Click"),
-                            (FlyoutTrigger::ClickOnly, "Click only"),
-                            (FlyoutTrigger::HoverOnly, "Hover only"),
+                        for (val, key) in [
+                            (FlyoutTrigger::HoverAndClick, "flyout-trigger-hover-click"),
+                            (FlyoutTrigger::ClickOnly, "flyout-trigger-click-only"),
+                            (FlyoutTrigger::HoverOnly, "flyout-trigger-hover-only"),
                         ] {
-                            if ui.selectable_value(&mut fly.trigger, val, lbl).changed() {
+                            if ui
+                                .selectable_value(&mut fly.trigger, val, i18n.t(key))
+                                .changed()
+                            {
                                 changed = true;
                             }
                         }
@@ -72,20 +80,23 @@ pub fn ui(
                 ui.end_row();
 
                 ui.label(i18n.t("field-flyout-backdrop"));
+                let backdrop_key = match fly.backdrop {
+                    FlyoutBackdrop::Acrylic => "flyout-backdrop-acrylic",
+                    FlyoutBackdrop::Solid => "flyout-backdrop-solid",
+                };
                 egui::ComboBox::from_id_salt("fly_backdrop")
-                    .selected_text(format!("{:?}", fly.backdrop))
+                    .selected_text(i18n.t(backdrop_key))
                     .show_ui(ui, |ui| {
-                        if ui
-                            .selectable_value(&mut fly.backdrop, FlyoutBackdrop::Acrylic, "Acrylic")
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                        if ui
-                            .selectable_value(&mut fly.backdrop, FlyoutBackdrop::Solid, "Solid")
-                            .changed()
-                        {
-                            changed = true;
+                        for (val, key) in [
+                            (FlyoutBackdrop::Acrylic, "flyout-backdrop-acrylic"),
+                            (FlyoutBackdrop::Solid, "flyout-backdrop-solid"),
+                        ] {
+                            if ui
+                                .selectable_value(&mut fly.backdrop, val, i18n.t(key))
+                                .changed()
+                            {
+                                changed = true;
+                            }
                         }
                     });
                 ui.end_row();
@@ -164,15 +175,26 @@ pub fn ui(
                 ui.end_row();
 
                 ui.label(i18n.t("field-gm-action"));
+                let gm_key = match gm.action {
+                    GameModeAction::HideOnly => "gm-action-hide-only",
+                    GameModeAction::HideAndLowPower => "gm-action-hide-low-power",
+                    GameModeAction::StrictAnticheat => "gm-action-strict-anticheat",
+                };
                 egui::ComboBox::from_id_salt("gm_action")
-                    .selected_text(format!("{:?}", gm.action))
+                    .selected_text(i18n.t(gm_key))
                     .show_ui(ui, |ui| {
-                        for (val, lbl) in [
-                            (GameModeAction::HideOnly, "Hide only"),
-                            (GameModeAction::HideAndLowPower, "Hide & low power"),
-                            (GameModeAction::StrictAnticheat, "Strict anti-cheat"),
+                        for (val, key) in [
+                            (GameModeAction::HideOnly, "gm-action-hide-only"),
+                            (GameModeAction::HideAndLowPower, "gm-action-hide-low-power"),
+                            (
+                                GameModeAction::StrictAnticheat,
+                                "gm-action-strict-anticheat",
+                            ),
                         ] {
-                            if ui.selectable_value(&mut gm.action, val, lbl).changed() {
+                            if ui
+                                .selectable_value(&mut gm.action, val, i18n.t(key))
+                                .changed()
+                            {
                                 changed = true;
                             }
                         }
@@ -253,4 +275,29 @@ fn pattern_list_editor(
         }
     });
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flyout_and_game_mode_enum_keys_exist_in_uk_en_ru() {
+        let keys = [
+            "flyout-trigger-hover-click",
+            "flyout-trigger-click-only",
+            "flyout-trigger-hover-only",
+            "flyout-backdrop-acrylic",
+            "flyout-backdrop-solid",
+            "gm-action-hide-only",
+            "gm-action-hide-low-power",
+            "gm-action-strict-anticheat",
+        ];
+        for lang in ["uk", "en", "ru"] {
+            let i18n = SettingsI18n::new(lang);
+            for key in keys {
+                assert_ne!(i18n.t(key), key, "missing `{key}` in `{lang}`");
+            }
+        }
+    }
 }

@@ -2179,12 +2179,23 @@ mod tests {
 
     #[test]
     fn presets_preserve_the_user_sizing_preferences() {
+        use crate::format::{DecimalSeparator, TempUnit};
+
         let mut cfg = Config::default();
         cfg.layout.size_mode = Some(SizeMode::FixedDip);
         cfg.layout.width_mode = WidthMode::Fixed(400);
         cfg.layout.height = 40;
         cfg.layout.scale_pct = 150;
         cfg.layout.fit_to_taskbar = false;
+        // Plate, units and interactions are user-owned as well.
+        cfg.surface.background_mode = BackgroundMode::Transparent;
+        cfg.surface.border_width = 2.0;
+        cfg.format.temp_unit = TempUnit::Fahrenheit;
+        cfg.format.decimal_separator = DecimalSeparator::Comma;
+        cfg.format.hide_unit = true;
+        cfg.interactions.left_click = ClickAction::CopySummary;
+        cfg.interactions.wheel_action = WheelAction::CyclePreset;
+        cfg.interactions.cycle_presets = vec!["minimal-1row".into()];
 
         find_builtin_preset("gamer-sparklines")
             .unwrap()
@@ -2196,6 +2207,25 @@ mod tests {
         assert_eq!(cfg.layout.height, 40);
         assert_eq!(cfg.layout.scale_pct, 150);
         assert!(!cfg.layout.fit_to_taskbar);
+        // A preset must not repaint the plate or reset units/interactions. The outline
+        // (border) is part of the preset's look, so it follows the preset.
+        assert_eq!(cfg.surface.background_mode, BackgroundMode::Transparent);
+        assert_eq!(
+            cfg.surface.border_width,
+            find_builtin_preset("gamer-sparklines")
+                .unwrap()
+                .surface
+                .border_width
+        );
+        assert_eq!(cfg.format.temp_unit, TempUnit::Fahrenheit);
+        assert_eq!(cfg.format.decimal_separator, DecimalSeparator::Comma);
+        assert!(cfg.format.hide_unit);
+        assert_eq!(cfg.interactions.left_click, ClickAction::CopySummary);
+        assert_eq!(cfg.interactions.wheel_action, WheelAction::CyclePreset);
+        assert_eq!(
+            cfg.interactions.cycle_presets,
+            vec!["minimal-1row".to_string()]
+        );
         // Content still comes from the preset.
         assert!(cfg.items.len() >= 5);
     }

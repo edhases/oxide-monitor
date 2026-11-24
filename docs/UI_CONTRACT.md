@@ -84,6 +84,10 @@ Do not hard-code English menu/balloon strings; use `Localizer::text`.
   submenu (5 built-in presets, immediate apply + persist), Game Mode, Lock position, Task Manager,
   Settings (`oxide-settings.exe` if present next to the exe, else Notepad fallback), Open config,
   Exit; hide shows a one-time localized balloon.
+- Runtime presets own `layout`/`items`/`typography` and the surface shape (opacity, corner
+  radius, padding, border). The user's plate (`surface.background_mode`,
+  `background_color`, `text_shadow`), all of `format.*` and `interactions.*` survive a
+  preset switch, and an edited draft demotes `general.active_preset` to `custom`.
 - External `config.toml` edits are hot-reloaded every 2 s (`mtime + size + hash`, paused during IPC
   live preview; invalid TOML preserves the active config and logs once). `oxide-monitor.exe` is the
   single atomic writer (`ReplaceFileW` + `.bak`) while running.

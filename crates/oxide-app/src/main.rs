@@ -4,6 +4,7 @@
 //! the sensor thread and the Win32 UI event loop.
 
 mod logging;
+mod runtime_settings;
 mod single_instance;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -29,11 +30,13 @@ use oxide_providers::{
     ExternalSensors, HttpDownloader, HttpFetcher, ProviderReadings, ProviderSource,
     WindowsVerifier, detect_pawnio, find_running_lhm,
 };
-use oxide_sensors::NativeSensors;
+use oxide_sensors::{NativeSensors, SensorSettings, next_deadline, time_until};
 use oxide_ui::Ui;
+use runtime_settings::{GeneralPublisher, SensorSettingsHandle, clone_settings};
 use single_instance::SingleInstance;
 
-/// Sampling cadence of the sensor thread.
+/// Sampling cadence used by `--headless` (the GUI loop follows
+/// `general.poll_interval_ms`).
 const POLL_INTERVAL: Duration = Duration::from_millis(1000);
 /// Back-off after a panicking provider.
 const PANIC_BACKOFF: Duration = Duration::from_secs(5);
@@ -45,6 +48,16 @@ const UPDATE_WAKE_INTERVAL: Duration = Duration::from_secs(30);
 const JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Number of samples taken by `--headless` (one per second).
 const HEADLESS_POLLS: usize = 3;
+/// Bounded automatic restart of the PawnIO helper after a transient read
+/// failure. Each relaunch may show a UAC prompt, so the sequence stops here and
+/// leaves the helper in `Error` until the user acts.
+const PAWNIO_READ_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+    Duration::from_secs(120),
+];
+/// Longest single sleep while waiting for the next tick, so shutdown is noticed.
+const SLEEP_SLICE: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Args {
@@ -149,6 +162,9 @@ fn run_gui(show_requested: bool, launched_by_autostart: bool) -> ExitCode {
     // Shared with the sensor thread and the UI: Settings Apply / hot reload swap the
     // provider configuration live without restarting the monitor.
     let provider_config = Arc::new(Mutex::new(config.providers.clone()));
+    // Sampler-level `[general]` options travel the same way: the sensor thread
+    // polls the shared handle and rebuilds only what changed.
+    let sensor_settings = Arc::new(Mutex::new(SensorSettings::from_config(&config)));
     let provider_updates = Arc::new(Mutex::new(Vec::<ProviderUpdateStatus>::new()));
     let pawnio_status = Arc::new(Mutex::new(PawnioStatus::default()));
     let game_mode = Arc::new(AtomicBool::new(false));
@@ -157,9 +173,9 @@ fn run_gui(show_requested: bool, launched_by_autostart: bool) -> ExitCode {
     let shared = Arc::new(Mutex::new(Snapshot::default()));
     let shutdown = Arc::new(AtomicBool::new(false));
     let sensor_thread = spawn_sensor_thread(
-        config.clone(),
         Arc::clone(&shared),
         Arc::clone(&shutdown),
+        Arc::clone(&sensor_settings),
         Arc::clone(&provider_config),
         Arc::clone(&provider_updates),
         Arc::clone(&pawnio_status),
@@ -302,11 +318,11 @@ fn load_config() -> Config {
     }
 }
 
-/// Spawn the 1 Hz sensor thread. Returns `None` if the thread could not start.
+/// Spawn the sensor thread. Returns `None` if the thread could not start.
 fn spawn_sensor_thread(
-    config: Config,
     shared: Arc<Mutex<Snapshot>>,
     shutdown: Arc<AtomicBool>,
+    sensor_settings: SensorSettingsHandle,
     provider_config: Arc<Mutex<ProvidersConfig>>,
     provider_updates: Arc<Mutex<Vec<ProviderUpdateStatus>>>,
     pawnio_status: Arc<Mutex<PawnioStatus>>,
@@ -315,9 +331,9 @@ fn spawn_sensor_thread(
         .name("oxide-sensors".into())
         .spawn(move || {
             sensor_loop(
-                config,
                 shared,
                 shutdown,
+                sensor_settings,
                 provider_config,
                 provider_updates,
                 pawnio_status,
@@ -394,19 +410,52 @@ fn headless_pawnio_status(providers: &ProvidersConfig) -> PawnioStatus {
 }
 
 fn sensor_loop(
-    config: Config,
     shared: Arc<Mutex<Snapshot>>,
     shutdown: Arc<AtomicBool>,
+    sensor_settings: SensorSettingsHandle,
     provider_config: Arc<Mutex<ProvidersConfig>>,
     provider_updates: Arc<Mutex<Vec<ProviderUpdateStatus>>>,
     pawnio_status: Arc<Mutex<PawnioStatus>>,
 ) {
-    let mut sensors = NativeSensors::new(config);
+    let mut current_settings = clone_settings(&sensor_settings);
+    let mut sensors = NativeSensors::with_settings(&current_settings);
+    let mut publisher = GeneralPublisher::new(Config::resolve_path());
     let mut current_providers = clone_provider_config(&provider_config);
     let mut external = ExternalSensors::new(current_providers.clone());
     let mut panic_count: u64 = 0;
+    let mut last_tick = Instant::now();
 
     while !shutdown.load(Ordering::Relaxed) {
+        // The UI owns config.toml; mirror its `[general]` section into the shared
+        // handle so an Apply/hot reload reaches the samplers on the next tick.
+        if let Some(settings) = publisher.poll(&sensor_settings) {
+            tracing::info!(
+                poll_interval_ms = settings.poll_interval_ms(),
+                gpu_poll_ms = settings.gpu_poll_ms(),
+                source = ?settings.cpu_temp_source(),
+                disk_index = ?settings.disk_index(),
+                adapter = ?settings.adapter(),
+                gpu_luid = ?settings.preferred_gpu_luid(),
+                "config.toml changed; preparing live sensor settings"
+            );
+        }
+
+        let next_settings = clone_settings(&sensor_settings);
+        if next_settings != current_settings {
+            if sensors.reconfigure(&next_settings) {
+                tracing::info!(
+                    poll_interval_ms = next_settings.poll_interval_ms(),
+                    gpu_poll_ms = next_settings.gpu_poll_ms(),
+                    source = ?next_settings.cpu_temp_source(),
+                    disk_index = ?next_settings.disk_index(),
+                    adapter = ?next_settings.adapter(),
+                    gpu_luid = ?next_settings.preferred_gpu_luid(),
+                    "live sensor configuration applied"
+                );
+            }
+            current_settings = next_settings;
+        }
+
         // Pick up Settings Apply / hot reload between ticks. No UI blocking: the lock
         // is held only for a cheap clone.
         let next_providers = clone_provider_config(&provider_config);
@@ -449,14 +498,34 @@ fn sensor_loop(
                     "sensor poll panicked; backing off"
                 );
                 thread::sleep(PANIC_BACKOFF);
+                last_tick = Instant::now();
                 continue;
             }
         }
 
-        thread::sleep(POLL_INTERVAL);
+        // Sleep to an absolute deadline, so a slow provider call does not
+        // stretch the period; the interval comes from the live settings.
+        let now = Instant::now();
+        let deadline = next_deadline(last_tick, current_settings.poll_interval(), now);
+        sleep_until(deadline, &shutdown);
+        last_tick = deadline;
     }
 
     tracing::debug!("sensor thread stopped");
+}
+
+/// Sleep until `deadline` in short slices so shutdown is noticed promptly.
+fn sleep_until(deadline: Instant, shutdown: &AtomicBool) {
+    loop {
+        if shutdown.load(Ordering::Relaxed) {
+            return;
+        }
+        let remaining = time_until(deadline, Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        thread::sleep(remaining.min(SLEEP_SLICE));
+    }
 }
 
 /// Background official-version checks and LHM staging. Never blocks the UI/sensor threads.
@@ -573,6 +642,9 @@ fn pawnio_loop(
     let mut last_publish = Instant::now();
     let mut published_state = controller.state();
     let mut published_temperature = None;
+    // Bounded auto-resume of a helper stopped by a transient read failure.
+    let mut read_retry_at: Option<Instant> = None;
+    let mut read_retry_attempt: usize = 0;
 
     publish_pawnio_status(
         &status,
@@ -613,6 +685,29 @@ fn pawnio_loop(
         if current_game_mode != last_game_mode {
             actions.extend(controller.on(PawnioEvent::GameMode(current_game_mode)));
             last_game_mode = current_game_mode;
+        }
+
+        // A transient read failure stops the helper; re-arm it after a bounded
+        // backoff so CPU temperature resumes without a new user action.
+        if !controller.retry_pending() {
+            read_retry_at = None;
+        } else if current_game_mode {
+            // Never relaunch while a game owns the foreground; the timer stays armed.
+        } else if let Some(delay) = PAWNIO_READ_RETRY_DELAYS.get(read_retry_attempt).copied() {
+            let now = Instant::now();
+            let due_at = *read_retry_at.get_or_insert(now + delay);
+            if now >= due_at {
+                tracing::info!(
+                    attempt = read_retry_attempt + 1,
+                    "retrying the PawnIO helper after a read failure"
+                );
+                read_retry_attempt += 1;
+                read_retry_at = None;
+                actions.extend(controller.on(PawnioEvent::RetryDue));
+            }
+        } else {
+            // Attempts exhausted: keep the error visible until the user acts.
+            read_retry_at = None;
         }
 
         // Publish "starting" before ShellExecuteEx blocks on the UAC prompt.
@@ -746,6 +841,11 @@ fn pawnio_loop(
         }
 
         let state = controller.state();
+        if state == PawnioState::Running {
+            // A healthy helper resets the read-failure retry budget.
+            read_retry_attempt = 0;
+            read_retry_at = None;
+        }
         if state != published_state
             || temperature != published_temperature
             || last_publish.elapsed() >= Duration::from_secs(1)

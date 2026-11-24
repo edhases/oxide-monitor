@@ -77,6 +77,8 @@ pub enum ConnectionMode {
 pub enum StatusBanner {
     Info(String),
     Success(String),
+    /// Reserved for non-blocking advisories (the Conflict banner has its own UI path).
+    #[allow(dead_code)]
     Warning(String),
     Error(String),
 }
@@ -97,6 +99,9 @@ pub struct SettingsState {
     pub has_live_telemetry: bool,
     pub active_tab: SettingsTab,
     pub conflict_detail: Option<String>,
+    /// Set when a commit reported `CommitStatus::Conflict`; the app answers with a fresh
+    /// `Hello` handshake (one-shot, consumed by [`Self::take_conflict_rehandshake`]).
+    pub conflict_rehandshake_pending: bool,
     pub status: Option<StatusBanner>,
     pub preview_pending_since: Option<Instant>,
     pub preview_active_on_monitor: bool,
@@ -130,6 +135,7 @@ impl SettingsState {
             has_live_telemetry: false,
             active_tab: SettingsTab::GeneralAndPresets,
             conflict_detail: None,
+            conflict_rehandshake_pending: false,
             status: None,
             preview_pending_since: None,
             preview_active_on_monitor: false,
@@ -170,8 +176,31 @@ impl SettingsState {
     pub fn mark_draft_changed(&mut self) {
         self.conflict_detail = None;
         self.status = None;
+        self.sync_active_preset();
         if self.is_connected() {
             self.preview_pending_since = Some(Instant::now());
+        }
+    }
+
+    /// Demote `general.active_preset` to `"custom"` once the draft no longer equals what
+    /// re-applying the named built-in preset would produce.
+    ///
+    /// Without this the preset gallery keeps showing the last applied preset as "Active"
+    /// (hiding its apply button) and the tray keeps a stale checkmark after any manual edit.
+    pub fn sync_active_preset(&mut self) {
+        let id = self.draft.general.active_preset.clone();
+        if id.eq_ignore_ascii_case("custom") {
+            return;
+        }
+        let Some(preset) = find_builtin_preset(&id) else {
+            return;
+        };
+        let mut probe = self.draft.clone();
+        preset.apply_to(&mut probe);
+        let mut current = self.draft.clone();
+        current.normalize();
+        if probe != current {
+            self.draft.general.active_preset = "custom".into();
         }
     }
 
@@ -186,14 +215,37 @@ impl SettingsState {
         true
     }
 
-    /// Load factory defaults into `self.draft` ONLY (preview until Apply).
+    /// Reset ONLY the widget look/layout sections of `self.draft` (preview until Apply).
+    ///
+    /// Deliberately scoped: `general.*` (language, theme, autostart, poll intervals,
+    /// `active_preset`), the sensor bindings (`disk_index`, `adapter`, `adapter_luid`,
+    /// `default_gpu_luid`, `cpu_temp_source`), `providers.*`, `aliases`, `game_mode` and
+    /// unknown `extra` keys are preserved. Only the taskbar geometry/anchor is reset inside
+    /// `taskbar` — visibility, backend, target monitor, lock, click-through and auto-hide
+    /// stay untouched.
     pub fn reset_to_defaults_preview(&mut self, i18n: &SettingsI18n) {
-        let preserved_extra = self.draft.extra.clone();
-        self.draft = Config::default();
-        self.draft.extra = preserved_extra;
+        let defaults = Config::default();
+
+        self.draft.items = defaults.items;
+        self.draft.layout = defaults.layout;
+        self.draft.surface = defaults.surface;
+        self.draft.typography = defaults.typography;
+        self.draft.format = defaults.format;
+        self.draft.interactions = defaults.interactions;
+        self.draft.flyout = defaults.flyout;
+
+        self.draft.taskbar.anchor = defaults.taskbar.anchor;
+        self.draft.taskbar.x_offset = defaults.taskbar.x_offset;
+        self.draft.taskbar.y_offset = defaults.taskbar.y_offset;
+        self.draft.taskbar.left_space_win11 = defaults.taskbar.left_space_win11;
+        self.draft.taskbar.right_space_fallback = defaults.taskbar.right_space_fallback;
+        self.draft.taskbar.snap_distance = defaults.taskbar.snap_distance;
+
         self.draft.normalize();
+        // `general.active_preset` stays as the user set it (explicitly preserved above);
+        // it is re-evaluated on the next edit through `sync_active_preset`.
         self.conflict_detail = None;
-        self.status = Some(StatusBanner::Info(i18n.t("status-reset-preview")));
+        self.status = Some(StatusBanner::Info(i18n.t("status-reset-scoped")));
         if self.is_connected() {
             self.preview_pending_since = Some(Instant::now());
         }
@@ -281,13 +333,18 @@ impl SettingsState {
                 self.portable_mode = portable_mode;
                 self.generation = generation;
                 self.committed_hash = config_hash;
+                let draft_was_dirty = self.is_dirty();
                 self.committed = (*active_config).clone();
-                self.draft = *active_config;
+                // Never clobber unsaved edits (a reconnect or a conflict re-handshake must
+                // refresh revision metadata only). A clean draft still tracks the monitor.
+                if !draft_was_dirty {
+                    self.draft = *active_config;
+                }
                 self.monitors = monitors;
-                self.conflict_detail = None;
                 self.preview_pending_since = None;
                 self.preview_active_on_monitor = false;
                 self.commit_in_flight = false;
+                self.conflict_rehandshake_pending = false;
                 self.refresh_autostart_status();
             }
             MonitorToSettings::TelemetryTick {
@@ -321,15 +378,15 @@ impl SettingsState {
                         self.status = Some(StatusBanner::Success(i18n.t("status-saved")));
                     }
                     CommitStatus::Conflict => {
-                        // Do NOT overwrite user's draft; show Conflict banner and update revision
-                        // only when user explicitly reloads.
+                        // Do NOT overwrite the user's draft; refresh the committed revision via
+                        // a fresh Hello handshake and let the user press Apply again.
                         self.conflict_detail =
-                            Some(error.unwrap_or_else(|| i18n.t("status-conflict")));
-                        self.status = Some(StatusBanner::Warning(i18n.t("status-conflict")));
+                            Some(error.unwrap_or_else(|| "commit conflict (no detail)".into()));
+                        self.conflict_rehandshake_pending = true;
                     }
                     CommitStatus::Error => {
                         self.status = Some(StatusBanner::Error(
-                            error.unwrap_or_else(|| "commit failed".into()),
+                            error.unwrap_or_else(|| i18n.t("status-commit-failed")),
                         ));
                     }
                 }
@@ -358,7 +415,25 @@ impl SettingsState {
         self.preview_active_on_monitor = false;
         self.commit_in_flight = false;
     }
+
+    /// Consume the one-shot "re-handshake after Conflict" flag.
+    pub fn take_conflict_rehandshake(&mut self) -> bool {
+        std::mem::take(&mut self.conflict_rehandshake_pending)
+    }
 }
+
+/// Localized section names listed by the "reset look" confirmation modal — they mirror
+/// exactly what [`SettingsState::reset_to_defaults_preview`] resets.
+pub const RESET_SCOPE_KEYS: [&str; 8] = [
+    "section-items",
+    "section-layout",
+    "section-surface",
+    "section-typography",
+    "section-format",
+    "section-interactions",
+    "section-flyout",
+    "reset-scope-taskbar",
+];
 
 /// Validate a `Config` v2 before committing.
 pub fn validate_config(cfg: &Config, i18n: &SettingsI18n) -> Vec<String> {
@@ -459,6 +534,21 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir.join("config.toml")
+    }
+
+    fn hello_ack(cfg: Config, generation: u64) -> MonitorToSettings {
+        let hash = cfg.canonical_hash();
+        MonitorToSettings::HelloAck {
+            protocol_version: 1,
+            app_version: "0.2.0".into(),
+            arch: "x86_64".into(),
+            config_path: "config.toml".into(),
+            portable_mode: false,
+            generation,
+            config_hash: hash,
+            active_config: Box::new(cfg),
+            monitors: vec![],
+        }
     }
 
     #[test]
@@ -602,6 +692,68 @@ flag = true
         assert!(state.conflict_detail.is_some());
         assert_eq!(state.draft.surface.opacity, 177);
         assert!(state.is_dirty());
+
+        // A conflict asks the app for a fresh Hello handshake (one-shot).
+        assert!(state.take_conflict_rehandshake());
+        assert!(!state.take_conflict_rehandshake());
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn hello_ack_refreshes_revision_but_never_clobbers_a_dirty_draft() {
+        let path = temp_cfg_path("hello_ack");
+        let i18n = SettingsI18n::new("en");
+        let mut state = SettingsState::load_local(path.clone());
+
+        // Clean draft: the monitor wins.
+        let mut from_monitor = Config::default();
+        from_monitor.surface.opacity = 200;
+        state.apply_ipc_message(hello_ack(from_monitor.clone(), 4), &i18n);
+        assert_eq!(state.draft.surface.opacity, 200);
+        assert_eq!(state.committed.surface.opacity, 200);
+        assert_eq!(state.generation, 4);
+        assert!(!state.is_dirty());
+
+        // Dirty draft: only revision metadata is refreshed.
+        state.draft.surface.opacity = 111;
+        state.mark_draft_changed();
+        let mut newer = from_monitor;
+        newer.surface.opacity = 180;
+        state.apply_ipc_message(hello_ack(newer, 5), &i18n);
+        assert_eq!(state.draft.surface.opacity, 111);
+        assert_eq!(state.committed.surface.opacity, 180);
+        assert_eq!(state.generation, 5);
+        assert!(state.is_dirty());
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn active_preset_becomes_custom_after_a_manual_look_edit() {
+        let path = temp_cfg_path("active_preset");
+        let mut state = SettingsState::load_local(path.clone());
+        state.draft = Config::default();
+        state.committed = state.draft.clone();
+
+        assert!(state.apply_preset_preview("minimal-1row"));
+        assert_eq!(state.draft.general.active_preset, "minimal-1row");
+
+        // Re-marking the untouched preset result keeps the id.
+        state.mark_draft_changed();
+        assert_eq!(state.draft.general.active_preset, "minimal-1row");
+
+        // A manual layout edit demotes the marker to "custom".
+        state.draft.layout.gap_x += 3;
+        state.mark_draft_changed();
+        assert_eq!(state.draft.general.active_preset, "custom");
+
+        // Non-visual edits (language, poll interval) never demote a matching preset.
+        assert!(state.apply_preset_preview("minimal-1row"));
+        state.draft.general.language = "ru".into();
+        state.draft.general.poll_interval_ms = 1500;
+        state.mark_draft_changed();
+        assert_eq!(state.draft.general.active_preset, "minimal-1row");
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
@@ -807,10 +959,68 @@ flag = true
             Some("ok")
         );
 
-        // Reset loads defaults into preview ONLY (disk untouched, unknown extra preserved).
+        // Reset is scoped to the widget look/layout preview ONLY (disk untouched, unknown
+        // extra preserved, general/providers/hardware bindings/aliases/game mode kept).
+        let def = Config::default();
         state.reset_to_defaults_preview(&i18n);
         assert!(state.is_dirty());
-        assert_eq!(state.draft.general.poll_interval_ms, 1000);
+
+        // Visual sections are back to factory defaults.
+        assert_eq!(state.draft.surface.opacity, def.surface.opacity);
+        assert_eq!(state.draft.layout.rows, def.layout.rows);
+        assert_eq!(state.draft.layout.fill_order, def.layout.fill_order);
+        assert_eq!(state.draft.format.digits, def.format.digits);
+        assert_eq!(state.draft.items[0].label, def.items[0].label);
+        assert_eq!(
+            state.draft.interactions.left_click,
+            def.interactions.left_click
+        );
+        assert_eq!(state.draft.flyout.width, def.flyout.width);
+        assert!(state.draft.flyout.enabled);
+
+        // Taskbar geometry/anchor reset, non-geometry taskbar settings preserved.
+        assert_eq!(state.draft.taskbar.anchor, def.taskbar.anchor);
+        assert_eq!(state.draft.taskbar.x_offset, def.taskbar.x_offset);
+        assert_eq!(state.draft.taskbar.y_offset, def.taskbar.y_offset);
+        assert_eq!(
+            state.draft.taskbar.left_space_win11,
+            def.taskbar.left_space_win11
+        );
+        assert_eq!(state.draft.taskbar.snap_distance, def.taskbar.snap_distance);
+        assert_eq!(state.draft.taskbar.backend, TaskbarBackend::Overlay);
+        assert!(!state.draft.taskbar.lock_position);
+        assert!(state.draft.taskbar.click_through);
+        assert_eq!(
+            state.draft.taskbar.autohide_behavior,
+            AutohideBehavior::KeepVisible
+        );
+        assert!(matches!(
+            state.draft.taskbar.monitor,
+            MonitorTarget::Device { .. }
+        ));
+
+        // General settings, providers, sensor bindings, aliases and game mode survive.
+        assert_eq!(state.draft.general.poll_interval_ms, 1200);
+        assert_eq!(state.draft.general.language, "en");
+        assert!(state.draft.general.autostart);
+        assert_eq!(
+            state.draft.general.active_preset, def.general.active_preset,
+            "the reset must keep the configured preset id"
+        );
+        assert_eq!(state.draft.general.cpu_temp_source, CpuTempSource::Acpi);
+        assert_eq!(state.draft.general.disk_index, Some(1));
+        assert_eq!(state.draft.general.adapter.as_deref(), Some("Wi-Fi"));
+        assert_eq!(state.draft.general.default_gpu_luid, Some(0x10DE_0001));
+        assert_eq!(state.draft.providers, def.providers);
+        assert_eq!(
+            state.draft.aliases.gpu_alias("NVIDIA GeForce GTX 1650"),
+            Some("GTX")
+        );
+        assert_eq!(
+            state.draft.game_mode.process_rules,
+            vec!["cs2.exe".to_string()]
+        );
+
         assert_eq!(
             state
                 .draft
@@ -826,6 +1036,7 @@ flag = true
                 .poll_interval_ms,
             1200
         );
+        assert_eq!(Config::load_from_path(&path).unwrap().surface.opacity, 215);
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }

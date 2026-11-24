@@ -52,20 +52,23 @@ pub fn ui(
                 ui.end_row();
 
                 ui.label(i18n.t("field-value-align"));
+                let align_key = match typo.value_align {
+                    ValueAlign::Right => "align-right",
+                    ValueAlign::Left => "align-left",
+                };
                 egui::ComboBox::from_id_salt("typo_val_align")
-                    .selected_text(format!("{:?}", typo.value_align))
+                    .selected_text(i18n.t(align_key))
                     .show_ui(ui, |ui| {
-                        if ui
-                            .selectable_value(&mut typo.value_align, ValueAlign::Right, "Right")
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                        if ui
-                            .selectable_value(&mut typo.value_align, ValueAlign::Left, "Left")
-                            .changed()
-                        {
-                            changed = true;
+                        for (val, key) in [
+                            (ValueAlign::Right, "align-right"),
+                            (ValueAlign::Left, "align-left"),
+                        ] {
+                            if ui
+                                .selectable_value(&mut typo.value_align, val, i18n.t(key))
+                                .changed()
+                            {
+                                changed = true;
+                            }
                         }
                     });
                 ui.end_row();
@@ -124,15 +127,23 @@ pub fn ui(
                 ui.end_row();
 
                 ui.label(i18n.t("field-speed-unit"));
+                let speed_key = match fmt.speed_unit {
+                    SpeedUnit::Auto => "speed-unit-auto",
+                    SpeedUnit::Kbps => "speed-unit-kbps",
+                    SpeedUnit::Mbps => "speed-unit-mbps",
+                };
                 egui::ComboBox::from_id_salt("fmt_speed_unit")
-                    .selected_text(format!("{:?}", fmt.speed_unit))
+                    .selected_text(i18n.t(speed_key))
                     .show_ui(ui, |ui| {
-                        for (val, lbl) in [
-                            (SpeedUnit::Auto, "Auto"),
-                            (SpeedUnit::Kbps, "Kb/s / KB/s"),
-                            (SpeedUnit::Mbps, "Mb/s / MB/s"),
+                        for (val, key) in [
+                            (SpeedUnit::Auto, "speed-unit-auto"),
+                            (SpeedUnit::Kbps, "speed-unit-kbps"),
+                            (SpeedUnit::Mbps, "speed-unit-mbps"),
                         ] {
-                            if ui.selectable_value(&mut fmt.speed_unit, val, lbl).changed() {
+                            if ui
+                                .selectable_value(&mut fmt.speed_unit, val, i18n.t(key))
+                                .changed()
+                            {
                                 changed = true;
                             }
                         }
@@ -170,57 +181,45 @@ pub fn ui(
                 ui.end_row();
 
                 ui.label(i18n.t("field-decimal-sep"));
+                let sep_key = match fmt.decimal_separator {
+                    DecimalSeparator::Dot => "decimal-dot",
+                    DecimalSeparator::Comma => "decimal-comma",
+                };
                 egui::ComboBox::from_id_salt("fmt_decimal_sep")
-                    .selected_text(match fmt.decimal_separator {
-                        DecimalSeparator::Dot => "Dot (.)",
-                        DecimalSeparator::Comma => "Comma (,)",
-                    })
+                    .selected_text(i18n.t(sep_key))
                     .show_ui(ui, |ui| {
-                        if ui
-                            .selectable_value(
-                                &mut fmt.decimal_separator,
-                                DecimalSeparator::Dot,
-                                "Dot (.)",
-                            )
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                        if ui
-                            .selectable_value(
-                                &mut fmt.decimal_separator,
-                                DecimalSeparator::Comma,
-                                "Comma (,)",
-                            )
-                            .changed()
-                        {
-                            changed = true;
+                        for (val, key) in [
+                            (DecimalSeparator::Dot, "decimal-dot"),
+                            (DecimalSeparator::Comma, "decimal-comma"),
+                        ] {
+                            if ui
+                                .selectable_value(&mut fmt.decimal_separator, val, i18n.t(key))
+                                .changed()
+                            {
+                                changed = true;
+                            }
                         }
                     });
                 ui.end_row();
 
                 ui.label(i18n.t("field-temp-unit"));
+                let temp_key = match fmt.temp_unit {
+                    TempUnit::Celsius => "temp-celsius",
+                    TempUnit::Fahrenheit => "temp-fahrenheit",
+                };
                 egui::ComboBox::from_id_salt("fmt_temp_unit")
-                    .selected_text(match fmt.temp_unit {
-                        TempUnit::Celsius => "°C (Celsius)",
-                        TempUnit::Fahrenheit => "°F (Fahrenheit)",
-                    })
+                    .selected_text(i18n.t(temp_key))
                     .show_ui(ui, |ui| {
-                        if ui
-                            .selectable_value(&mut fmt.temp_unit, TempUnit::Celsius, "°C (Celsius)")
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                        if ui
-                            .selectable_value(
-                                &mut fmt.temp_unit,
-                                TempUnit::Fahrenheit,
-                                "°F (Fahrenheit)",
-                            )
-                            .changed()
-                        {
-                            changed = true;
+                        for (val, key) in [
+                            (TempUnit::Celsius, "temp-celsius"),
+                            (TempUnit::Fahrenheit, "temp-fahrenheit"),
+                        ] {
+                            if ui
+                                .selectable_value(&mut fmt.temp_unit, val, i18n.t(key))
+                                .changed()
+                            {
+                                changed = true;
+                            }
                         }
                     });
                 ui.end_row();
@@ -305,4 +304,30 @@ fn font_spec_section(
             ui.end_row();
         });
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_enum_option_keys_exist_in_uk_en_ru() {
+        let keys = [
+            "align-right",
+            "align-left",
+            "speed-unit-auto",
+            "speed-unit-kbps",
+            "speed-unit-mbps",
+            "decimal-dot",
+            "decimal-comma",
+            "temp-celsius",
+            "temp-fahrenheit",
+        ];
+        for lang in ["uk", "en", "ru"] {
+            let i18n = SettingsI18n::new(lang);
+            for key in keys {
+                assert_ne!(i18n.t(key), key, "missing `{key}` in `{lang}`");
+            }
+        }
+    }
 }

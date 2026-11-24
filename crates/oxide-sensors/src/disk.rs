@@ -42,7 +42,7 @@ use windows::Win32::System::Ioctl::{
 };
 use windows::core::PCWSTR;
 
-use crate::pdh::{CounterValue, PdhCounter, PdhQuery, wide_null};
+use crate::pdh::{CounterValue, PdhCounter, PdhQuery, RetryGate, wide_null};
 
 const IDLE_COUNTER: &str = r"\PhysicalDisk(*)\% Idle Time";
 
@@ -55,6 +55,10 @@ const MAX_PHYSICAL_DRIVE: u32 = 31;
 const RESCAN_INTERVAL: Duration = Duration::from_secs(45);
 /// Retry sooner while no disk is visible at all (common for USB-only systems).
 const EMPTY_RESCAN_INTERVAL: Duration = Duration::from_secs(30);
+/// A `PhysicalDisk` PDH provider that is not ready yet (early logon autostart,
+/// driver update) is re-attempted at this cadence instead of staying empty for
+/// the whole session. Failures never retry on every tick.
+const PDH_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 /// `poll()` and `poll_all()` are usually called together for one snapshot.
 /// Reuse the result of a just-completed sample instead of collecting PDH
 /// counters twice within the same tick (a second immediate collect produces
@@ -639,6 +643,7 @@ fn select_primary(
 pub(crate) struct DiskSampler {
     query: Option<PdhQuery>,
     idle: Option<PdhCounter>,
+    pdh_retry: RetryGate,
     primed: bool,
     warned_pdh: bool,
     drives: Vec<DriveReading>,
@@ -650,14 +655,10 @@ pub(crate) struct DiskSampler {
 
 impl DiskSampler {
     pub(crate) fn new(disk_index: Option<u32>) -> Self {
-        let query = PdhQuery::open();
-        let idle = query
-            .as_ref()
-            .and_then(|query| query.add_counter(IDLE_COUNTER));
-
         let mut sampler = Self {
-            query,
-            idle,
+            query: None,
+            idle: None,
+            pdh_retry: RetryGate::new(PDH_RETRY_INTERVAL),
             primed: false,
             warned_pdh: false,
             drives: Vec::new(),
@@ -666,8 +667,36 @@ impl DiskSampler {
             total_activity: None,
             cache: None,
         };
+        sampler.open_counters(Instant::now());
         sampler.rescan(Instant::now());
         sampler
+    }
+
+    /// (Re)open the PDH query and the wildcard `% Idle Time` counter.
+    ///
+    /// Returns `true` when both handles exist. A failed open schedules the next
+    /// attempt ([`PDH_RETRY_INTERVAL`]) and leaves activity empty meanwhile.
+    fn open_counters(&mut self, now: Instant) -> bool {
+        let query = PdhQuery::open();
+        let idle = query
+            .as_ref()
+            .and_then(|query| query.add_counter(IDLE_COUNTER));
+
+        let opened = query.is_some() && idle.is_some();
+        // A query without its counter is useless: drop it instead of keeping a
+        // half-open handle around.
+        let (query, idle) = if opened { (query, idle) } else { (None, None) };
+        self.query = query;
+        self.idle = idle;
+        if opened {
+            // New query: delta counters need a fresh priming collect.
+            self.primed = false;
+            self.warned_pdh = false;
+            self.pdh_retry.succeeded();
+        } else {
+            self.pdh_retry.failed(now);
+        }
+        opened
     }
 
     /// Primary disk for the single-disk widget.
@@ -721,13 +750,20 @@ impl DiskSampler {
 
     fn sample_activity(&mut self) -> BTreeMap<u32, f32> {
         self.total_activity = None;
+        let now = Instant::now();
 
         if self.query.is_none() || self.idle.is_none() {
-            if !self.warned_pdh {
-                debug!("PDH PhysicalDisk counters unavailable");
-                self.warned_pdh = true;
+            // One-shot failure (provider not ready at logon, driver update):
+            // retry periodically instead of leaving activity empty forever.
+            if self.pdh_retry.due(now) && self.open_counters(now) {
+                debug!("PDH PhysicalDisk counters became available");
+            } else {
+                if !self.warned_pdh {
+                    debug!("PDH PhysicalDisk counters unavailable");
+                    self.warned_pdh = true;
+                }
+                return BTreeMap::new();
             }
-            return BTreeMap::new();
         }
 
         let collected = self.query.as_ref().is_some_and(|query| query.collect());

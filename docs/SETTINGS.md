@@ -14,7 +14,7 @@
 
 GUI є основним шляхом редагування конфігурації (TOML лишається advanced/fallback через кнопку **«Відкрити TOML…»**):
 
-1. **Пресети та загальне (`general`):** 5 вбудованих пресетів (миттєвий preview без запису на диск), мова (`uk` / `en` / `ru` через Fluent), тема (`auto` / `dark` / `light`), автозапуск, інтервали опитування сенсорів і GPU, джерело температури CPU (`Auto` / `Acpi` / `Provider` / `Off`), пріоритетні пристрої (`disk_index`, `adapter`, `default_gpu_luid`), інформація про `config.toml` і ревізію.
+1. **Пресети та загальне (`general`):** 5 вбудованих пресетів (миттєвий preview без запису на диск; пресет змінює розкладку/елементи/типографіку, але **не** переписує твої «підписні» налаштування — `background_mode`/`background_color`, `text_shadow`, увесь `format.*` і `interactions.*`), мова (`uk` / `en` / `ru` через Fluent), тема (`auto` / `dark` / `light`), автозапуск, інтервали опитування сенсорів і GPU, джерело температури CPU (`Auto` / `Acpi` / `Provider` / `Off`), пріоритетні пристрої (`disk_index`, `adapter`, `default_gpu_luid`), інформація про `config.toml` і ревізію. Усі сенсорні поля застосовуються на ходу, без перезапуску монітора.
 2. **Елементи та аліаси (`items` + `aliases`):** видимість, порядок (`↑`/`↓`), дублювання, додавання/видалення, повний інспектор `ItemConfig` (`uid`, `label`, `group`, усі 16 типів `MetricSource` із таргетами, усі 4 візуальні режими `Text`/`TextSparkline`/`TextProgress`/`GraphOnly`, редактор `ColorRule` `Static`/`Steps`/`Gradient` OKLab, `GridSlot`) та аліаси для GPU, дисків і мережевих адаптерів із підказками знайденого заліза.
 3. **Макет і поверхня (`layout` + `surface`):** `mode`, `rows`, `fill_order`, `column_sizing`, `width_mode`, швидка кнопка **«Встановити 294×35»** + `exact_physical_size`, `max_width`, `height`, `gap_x`/`gap_y`, `vertical_auto_adapt`, візуальні групи/пігулки; `background_mode`, кольори фону й рамки з альфою, `opacity`, `corner_radius`, `border_width`, `text_shadow`, `padding`, `cell_padding`, `background_image`.
 4. **Типографіка і формат (`typography` + `format`):** `tabular_nums` (OpenType `tnum`), `color_emoji`, `value_align`, окремі `FontSpec` для `label`/`value`/`unit`; `unit_byte`, `speed_unit`, `digits`, `hide_unit`, `hide_percent`, `separate_space`, `short_mode`, `decimal_separator`, `temp_unit`.
@@ -26,10 +26,12 @@ GUI є основним шляхом редагування конфігурац
 - **Верхній Live Preview** використовує той самий `oxide_render::WidgetRenderer` (Direct2D/DirectWrite), що й віджет на панелі задач, із перемикачем темного/світлого фону таскбара, зумом `100/150/200%` і перемикачем живих даних / симулятора навантаження `0–100%`.
 - **IPC-режим (коли запущено `oxide-monitor.exe`):**
   - Будь-яка зміна надсилається як `PreviewConfig` із дебаунсом ~45 ms (на диск нічого не пишеться).
-  - **«Застосувати»** надсилає `CommitConfig { expected_generation, expected_hash, config }`; при зовнішній зміні файлу показується банер конфлікту без втрати чернетки.
-  - **«Скасувати»** або закриття вікна без збереження відкочує віджет через `RevertConfig` / disconnect rollback.
-  - **«Скинути»** завантажує дефолти у попередній перегляд (зберігаючи невідомі top-level ключі `Config.extra`).
-- **Standalone-режим (без запущеного `oxide-monitor.exe`):** показує жовтий банер автономного режиму та зберігає зміни атомарно напряму в `config.toml` (`ReplaceFileW` + `.bak`) лише після натискання **«Застосувати»**.
+  - **«Застосувати»** надсилає `CommitConfig { expected_generation, expected_hash, config }`. При зовнішній зміні файлу показується локалізований банер конфлікту з деталями: чернетка не втрачається, ревізія тихо перечитується через повторний `Hello`, і достатньо натиснути **«Застосувати ще раз»**.
+  - **Ctrl+S** = «Застосувати», **Esc** закриває діалог підтвердження.
+  - **Закриття вікна / «Перезавантажити з монітора»** з незбереженими змінами питає: Застосувати / Відкинути / Скасувати (без підтвердження чернетка більше не зникає).
+  - **«Скинути»** повертає лише вигляд/розкладку (елементи, `layout`, `surface`, `typography`, `format`, `interactions`, `flyout`, геометрію якоря) після підтвердження; `general.*` (мова, тема, автозапуск, інтервали, пресет), `providers.*` і прив'язки до заліза (`disk_index`, `adapter`, `default_gpu_luid`, `cpu_temp_source`) зберігаються.
+  - Після ручної правки `general.active_preset` стає `"custom"`, тож галерея й трей більше не показують застарілий «активний» пресет.
+  - **Standalone-режим (без запущеного `oxide-monitor.exe`):** показує жовтий банер автономного режиму та зберігає зміни атомарно напряму в `config.toml` (`ReplaceFileW` + `.bak`) лише після натискання **«Застосувати»**.
 
 ## 4. Відомі обмеження (Known Gaps)
 

@@ -40,15 +40,23 @@ pub fn ui(
                 ui.end_row();
 
                 ui.label(i18n.t("field-tb-backend"));
+                let backend_lbl = match tb.backend {
+                    TaskbarBackend::Overlay => i18n.t("tb-backend-overlay"),
+                    TaskbarBackend::Embed => i18n.t("tb-backend-embed"),
+                    TaskbarBackend::TrayOnly => i18n.t("tb-backend-tray-only"),
+                };
                 egui::ComboBox::from_id_salt("tb_backend")
-                    .selected_text(format!("{:?}", tb.backend))
+                    .selected_text(backend_lbl)
                     .show_ui(ui, |ui| {
-                        for (val, lbl) in [
-                            (TaskbarBackend::Overlay, "Overlay (default)"),
-                            (TaskbarBackend::Embed, "Embed (experimental)"),
-                            (TaskbarBackend::TrayOnly, "Tray only"),
+                        for (val, key) in [
+                            (TaskbarBackend::Overlay, "tb-backend-overlay"),
+                            (TaskbarBackend::Embed, "tb-backend-embed"),
+                            (TaskbarBackend::TrayOnly, "tb-backend-tray-only"),
                         ] {
-                            if ui.selectable_value(&mut tb.backend, val, lbl).changed() {
+                            if ui
+                                .selectable_value(&mut tb.backend, val, i18n.t(key))
+                                .changed()
+                            {
                                 changed = true;
                             }
                         }
@@ -264,24 +272,23 @@ pub fn ui(
                 ui.end_row();
 
                 ui.label(i18n.t("field-wheel-action"));
+                let wheel_lbl = match inter.wheel_action {
+                    WheelAction::None => i18n.t("wheel-none"),
+                    WheelAction::CyclePreset => i18n.t("wheel-cycle-preset"),
+                };
                 egui::ComboBox::from_id_salt("act_wheel")
-                    .selected_text(format!("{:?}", inter.wheel_action))
+                    .selected_text(wheel_lbl)
                     .show_ui(ui, |ui| {
-                        if ui
-                            .selectable_value(&mut inter.wheel_action, WheelAction::None, "None")
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                        if ui
-                            .selectable_value(
-                                &mut inter.wheel_action,
-                                WheelAction::CyclePreset,
-                                "Cycle preset",
-                            )
-                            .changed()
-                        {
-                            changed = true;
+                        for (val, key) in [
+                            (WheelAction::None, "wheel-none"),
+                            (WheelAction::CyclePreset, "wheel-cycle-preset"),
+                        ] {
+                            if ui
+                                .selectable_value(&mut inter.wheel_action, val, i18n.t(key))
+                                .changed()
+                            {
+                                changed = true;
+                            }
                         }
                     });
                 ui.end_row();
@@ -323,10 +330,10 @@ fn click_action_editor(
         let mut next_idx = cur_idx;
         egui::ComboBox::from_id_salt(id_salt)
             .width(210.0)
-            .selected_text(ACTION_LABELS[cur_idx])
+            .selected_text(i18n.t(ACTION_KEYS[cur_idx]))
             .show_ui(ui, |ui| {
-                for (i, lbl) in ACTION_LABELS.iter().enumerate() {
-                    ui.selectable_value(&mut next_idx, i, *lbl);
+                for (i, key) in ACTION_KEYS.iter().enumerate() {
+                    ui.selectable_value(&mut next_idx, i, i18n.t(*key));
                 }
             });
         if next_idx != cur_idx {
@@ -363,17 +370,17 @@ fn click_action_editor(
     changed
 }
 
-const ACTION_LABELS: [&str; 10] = [
-    "None",
-    "Toggle Flyout",
-    "Open Settings",
-    "Open Task Manager",
-    "Open Resource Monitor",
-    "Open Network Stats",
-    "Toggle Game Mode",
-    "Cycle Preset",
-    "Copy Summary",
-    "Run Command…",
+const ACTION_KEYS: [&str; 10] = [
+    "action-none",
+    "action-toggle-flyout",
+    "action-open-settings",
+    "action-open-task-manager",
+    "action-open-resource-monitor",
+    "action-open-network-stats",
+    "action-toggle-game-mode",
+    "action-cycle-preset",
+    "action-copy-summary",
+    "action-run-command",
 ];
 
 fn action_kind_index(a: &ClickAction) -> usize {
@@ -406,5 +413,59 @@ fn default_action_for_kind(idx: usize) -> ClickAction {
             args: Vec::new(),
         },
         _ => ClickAction::None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn all_actions() -> [ClickAction; 10] {
+        [
+            ClickAction::None,
+            ClickAction::ToggleFlyout,
+            ClickAction::OpenSettings,
+            ClickAction::OpenTaskManager,
+            ClickAction::OpenResourceMonitor,
+            ClickAction::OpenNetworkStats,
+            ClickAction::ToggleGameMode,
+            ClickAction::CyclePreset,
+            ClickAction::CopySummary,
+            ClickAction::RunCommand {
+                path: String::new(),
+                args: Vec::new(),
+            },
+        ]
+    }
+
+    #[test]
+    fn action_kind_index_round_trips_for_every_variant() {
+        for (idx, action) in all_actions().iter().enumerate() {
+            assert_eq!(action_kind_index(action), idx, "action {action:?}");
+            assert_eq!(
+                std::mem::discriminant(&default_action_for_kind(idx)),
+                std::mem::discriminant(action)
+            );
+        }
+    }
+
+    #[test]
+    fn action_keys_are_localized_in_uk_en_ru() {
+        assert_eq!(ACTION_KEYS.len(), all_actions().len());
+        for lang in ["uk", "en", "ru"] {
+            let i18n = SettingsI18n::new(lang);
+            for key in ACTION_KEYS {
+                assert_ne!(i18n.t(key), key, "missing `{key}` in `{lang}`");
+            }
+            for key in [
+                "tb-backend-overlay",
+                "tb-backend-embed",
+                "tb-backend-tray-only",
+                "wheel-none",
+                "wheel-cycle-preset",
+            ] {
+                assert_ne!(i18n.t(key), key, "missing `{key}` in `{lang}`");
+            }
+        }
     }
 }

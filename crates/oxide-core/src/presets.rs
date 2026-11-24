@@ -41,6 +41,9 @@ pub struct PresetDefinition {
     pub layout: LayoutConfig,
     #[serde(default)]
     pub typography: TypographyConfig,
+    /// Formatting snapshot kept for `.oxide-preset.toml` compatibility. `apply_to`
+    /// deliberately does not apply it: `format.*` (units, separators, digits) stays
+    /// user-owned, so a °F/comma-decimal user is never reset by a preset switch.
     #[serde(default)]
     pub format: FormatOptions,
     #[serde(default)]
@@ -48,16 +51,45 @@ pub struct PresetDefinition {
 }
 
 impl PresetDefinition {
-    /// Apply only visual/layout/item sections onto an existing user `Config`,
-    /// preserving hardware bindings, aliases, providers, autostart, and Game Mode.
+    /// Apply the preset's look and layout onto an existing user `Config` and set
+    /// `general.active_preset`, without resetting the user's own preferences.
+    ///
+    /// What a preset OWNS (and therefore replaces) is the widget's identity:
+    /// - `layout` (mode, rows, gaps, groups, ...),
+    /// - `items`,
+    /// - `typography`,
+    /// - the shape fields of `surface`: `opacity`, `corner_radius`, `padding`,
+    ///   `cell_padding` and `background_image`,
+    /// - `general.active_preset`.
+    ///
+    /// What stays USER-OWNED (carried over untouched):
+    /// - `general.*` (autostart, polling, GPU binding, widget sizing below, ...),
+    /// - `providers.*`, `aliases.*`, `taskbar.*`, `game_mode.*`, `flyout.*`,
+    /// - `interactions.*` — click actions, wheel action and the preset cycle list;
+    ///   presets do not define interactions, so changing them would be accidental,
+    /// - the plate choice in `surface`: `background_mode` and `background_color`
+    ///   (plus `text_shadow`),
+    /// - all of `format.*` — temperature unit, decimal separator, digits, unit
+    ///   visibility, byte/speed units, spacing and compact mode. A °F/comma-decimal
+    ///   user keeps their units across preset switches.
     ///
     /// Widget sizing (`size_mode`, `scale_pct`, `fit_to_taskbar` and the explicit fixed
     /// width/height when a size mode is selected) is a global user preference and is
-    /// preserved across preset switches.
+    /// preserved across preset switches as well.
     pub fn apply_to(&self, config: &mut Config) {
         let previous_layout = config.layout.clone();
+        let previous_surface = config.surface.clone();
+
         config.general.active_preset = self.preset.id.clone();
+
         config.surface = self.surface.clone();
+        // The plate (`background_mode`/`background_color`) and text shadow are the user's
+        // choice, not part of a preset's identity, so keep the previous values. Everything
+        // else in `surface` — opacity, corner radius, padding, border — is preset-owned.
+        config.surface.background_mode = previous_surface.background_mode;
+        config.surface.background_color = previous_surface.background_color;
+        config.surface.text_shadow = previous_surface.text_shadow;
+
         config.layout = self.layout.clone();
         config.layout.scale_pct = previous_layout.scale_pct;
         config.layout.fit_to_taskbar = previous_layout.fit_to_taskbar;
@@ -67,7 +99,8 @@ impl PresetDefinition {
             config.layout.height = previous_layout.height;
         }
         config.typography = self.typography.clone();
-        config.format = self.format.clone();
+        // `config.format` is deliberately left untouched: units, separators and digit
+        // preferences belong to the user, not to a preset's look.
         config.items = self.items.clone();
         config.normalize();
     }
@@ -156,7 +189,7 @@ fn preset_minimal_1row() -> PresetDefinition {
             name: "Мінімалізм (1 рядок)".into(),
             author: "Oxide Monitor".into(),
             version: "1.0".into(),
-            description: "Тонка прозора смуга в 1 рядок: мережа, CPU та RAM.".into(),
+            description: "Тонка смуга в 1 рядок: мережа, CPU та RAM.".into(),
         },
         surface: SurfaceConfig {
             background_mode: BackgroundMode::Transparent,
@@ -646,6 +679,42 @@ fn preset_vertical_stack() -> PresetDefinition {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{ClickAction, WheelAction};
+    use crate::format::{DecimalSeparator, TempUnit};
+
+    /// Plate color used to prove a preset does not repaint the user's background.
+    const PLATE_COLOR: Rgba = Rgba::new(12, 34, 56, 78);
+
+    /// Config that has explicit user preferences in every preset-adjacent section.
+    fn user_customized_config() -> Config {
+        let mut cfg = Config::default();
+        cfg.general.autostart = true;
+        cfg.providers.hwinfo = true;
+
+        // Plate/outline is the user's choice, not a preset's identity.
+        cfg.surface.background_mode = BackgroundMode::Transparent;
+        cfg.surface.background_color = ColorSpec::Static(PLATE_COLOR);
+        cfg.surface.border_width = 2.0;
+        cfg.surface.border_color = ColorSpec::parse("#FF8800").unwrap();
+        cfg.surface.text_shadow = false;
+
+        // Units and separators are user preferences too.
+        cfg.format.temp_unit = TempUnit::Fahrenheit;
+        cfg.format.decimal_separator = DecimalSeparator::Comma;
+        cfg.format.hide_unit = true;
+        cfg.format.hide_percent = true;
+        cfg.format.digits = 3;
+        cfg.format.unit_byte = true;
+        cfg.format.speed_unit = SpeedUnit::Mbps;
+        cfg.format.separate_space = false;
+        cfg.format.short_mode = true;
+
+        cfg.interactions.left_click = ClickAction::CopySummary;
+        cfg.interactions.double_click = ClickAction::ToggleGameMode;
+        cfg.interactions.wheel_action = WheelAction::CyclePreset;
+        cfg.interactions.cycle_presets = vec!["minimal-1row".into(), "vertical-stack".into()];
+        cfg
+    }
 
     #[test]
     fn all_five_builtin_presets_roundtrip_toml_and_apply_cleanly() {
@@ -665,6 +734,128 @@ mod tests {
             assert!(cfg.general.autostart);
             assert!(cfg.providers.hwinfo);
             assert_eq!(cfg.general.active_preset, preset.preset.id);
+        }
+    }
+
+    /// A preset replaces the widget's look/layout but keeps the user's plate, units and
+    /// interactions.
+    #[test]
+    fn presets_preserve_user_plate_units_and_interactions() {
+        let user = user_customized_config();
+        let expected_plate_color = ColorSpec::Static(PLATE_COLOR);
+
+        for preset in builtin_presets() {
+            let id = &preset.preset.id;
+            let mut next = user.clone();
+            preset.apply_to(&mut next);
+
+            assert_eq!(next.general.active_preset, *id);
+            assert!(next.general.autostart, "{id}: general.* must be untouched");
+            assert!(next.providers.hwinfo, "{id}: providers.* must be untouched");
+
+            // User-owned plate survives every preset switch; the outline (border) belongs
+            // to the preset's look.
+            assert_eq!(
+                next.surface.background_mode,
+                BackgroundMode::Transparent,
+                "{id}: background_mode is user-owned"
+            );
+            assert_eq!(
+                next.surface.background_color, expected_plate_color,
+                "{id}: background_color is user-owned"
+            );
+            assert_eq!(
+                next.surface.border_width, preset.surface.border_width,
+                "{id}: border_width belongs to the preset"
+            );
+            assert_eq!(
+                next.surface.border_color, preset.surface.border_color,
+                "{id}: border_color belongs to the preset"
+            );
+            assert!(!next.surface.text_shadow, "{id}: text_shadow is user-owned");
+
+            // Units/formatting and interactions are user-owned as well.
+            assert_eq!(next.format, user.format, "{id}: format.* is user-owned");
+            assert_eq!(
+                next.interactions, user.interactions,
+                "{id}: interactions.* is user-owned"
+            );
+
+            // The preset's shape still lands.
+            assert_eq!(
+                next.surface.opacity, preset.surface.opacity,
+                "{id}: opacity"
+            );
+            assert_eq!(
+                next.surface.corner_radius, preset.surface.corner_radius,
+                "{id}: corner_radius"
+            );
+            assert_eq!(
+                next.surface.padding, preset.surface.padding,
+                "{id}: padding"
+            );
+            assert_eq!(
+                next.surface.cell_padding, preset.surface.cell_padding,
+                "{id}: cell_padding"
+            );
+
+            // Layout, items and typography follow the preset.
+            assert_eq!(next.layout.mode, preset.layout.mode, "{id}: layout.mode");
+            assert_eq!(next.layout.rows, preset.layout.rows, "{id}: layout.rows");
+            assert_eq!(
+                next.layout.width_mode, preset.layout.width_mode,
+                "{id}: layout.width_mode"
+            );
+            assert_eq!(
+                next.layout.height, preset.layout.height,
+                "{id}: layout.height"
+            );
+            assert_eq!(next.layout.gap_x, preset.layout.gap_x, "{id}: layout.gap_x");
+            assert_eq!(next.layout.gap_y, preset.layout.gap_y, "{id}: layout.gap_y");
+            assert_eq!(
+                next.layout.groups, preset.layout.groups,
+                "{id}: layout.groups"
+            );
+            assert_eq!(next.typography, preset.typography, "{id}: typography");
+            let applied_items: Vec<&str> =
+                next.items.iter().map(|item| item.uid.as_str()).collect();
+            let preset_items: Vec<&str> =
+                preset.items.iter().map(|item| item.uid.as_str()).collect();
+            assert_eq!(applied_items, preset_items, "{id}: items");
+        }
+    }
+
+    /// Regression: a default config still receives the preset's whole layout (nothing in
+    /// the default surface/format accidentally blocks the preset from applying).
+    #[test]
+    fn default_config_receives_the_preset_layout() {
+        for preset in builtin_presets() {
+            let id = &preset.preset.id;
+            let mut cfg = Config::default();
+            preset.apply_to(&mut cfg);
+
+            assert_eq!(cfg.general.active_preset, *id);
+            assert_eq!(cfg.layout.mode, preset.layout.mode, "{id}: layout.mode");
+            assert_eq!(cfg.layout.rows, preset.layout.rows, "{id}: layout.rows");
+            assert_eq!(
+                cfg.layout.width_mode, preset.layout.width_mode,
+                "{id}: layout.width_mode"
+            );
+            assert_eq!(
+                cfg.layout.height, preset.layout.height,
+                "{id}: layout.height"
+            );
+            assert_eq!(cfg.layout.gap_x, preset.layout.gap_x, "{id}: layout.gap_x");
+            assert_eq!(cfg.surface.opacity, preset.surface.opacity, "{id}: opacity");
+            assert_eq!(
+                cfg.surface.corner_radius, preset.surface.corner_radius,
+                "{id}: corner_radius"
+            );
+            assert_eq!(cfg.typography, preset.typography, "{id}: typography");
+            let applied_items: Vec<&str> = cfg.items.iter().map(|item| item.uid.as_str()).collect();
+            let preset_items: Vec<&str> =
+                preset.items.iter().map(|item| item.uid.as_str()).collect();
+            assert_eq!(applied_items, preset_items, "{id}: items");
         }
     }
 }

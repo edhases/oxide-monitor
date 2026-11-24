@@ -27,7 +27,7 @@ use windows::Win32::Foundation::HWND;
 use crate::i18n::SettingsI18n;
 use crate::ipc_worker::{IpcUiEvent, IpcUiRequest, IpcWorker};
 use crate::preview::LivePreviewPanel;
-use crate::state::{ConnectionMode, SettingsState, SettingsTab, StatusBanner};
+use crate::state::{ConnectionMode, RESET_SCOPE_KEYS, SettingsState, SettingsTab, StatusBanner};
 use crate::tabs::flyout_gamemode::FlyoutGameModeUiState;
 use crate::tabs::items_aliases::ItemsAliasesUiState;
 use crate::theme::{apply_fluent_theme, card_frame, load_windows_ui_font};
@@ -167,6 +167,10 @@ fn main() {
                 spike_probe: cli.spike_probe,
                 first_frame_done: false,
                 autostart_recheck_at: None,
+                pending_confirm: None,
+                close_after_apply: false,
+                reload_after_apply: false,
+                force_close: false,
             }))
         }),
     );
@@ -194,6 +198,32 @@ struct SettingsApp {
     spike_probe: Option<PathBuf>,
     first_frame_done: bool,
     autostart_recheck_at: Option<Instant>,
+    /// Modal confirmation currently waiting for the user (close / reload / reset).
+    pending_confirm: Option<ConfirmAction>,
+    /// Close the window as soon as the in-flight commit succeeds.
+    close_after_apply: bool,
+    /// Reload from the monitor as soon as the in-flight commit succeeds.
+    reload_after_apply: bool,
+    /// The user already approved closing this frame (Discard path) — do not re-prompt.
+    force_close: bool,
+}
+
+/// Destructive UI action that needs an explicit confirmation when the draft is dirty.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConfirmAction {
+    CloseApp,
+    ReloadFromMonitor,
+    ResetToDefaults,
+}
+
+/// Which button of the confirmation modal the user pressed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConfirmChoice {
+    /// Apply the draft (close/reload flows) or perform the reset.
+    Primary,
+    /// Throw the draft away (close/reload flows).
+    Secondary,
+    Cancel,
 }
 
 impl SettingsApp {
@@ -215,6 +245,13 @@ impl SettingsApp {
                     let is_commit_result =
                         matches!(&*msg, oxide_ipc::MonitorToSettings::CommitResult { .. });
                     self.state.apply_ipc_message(*msg, &self.i18n);
+                    if self.state.take_conflict_rehandshake() {
+                        // Refresh `committed`/generation/hash without touching the draft:
+                        // the worker reconnects and sends a fresh Hello.
+                        if let Some(worker) = &self.worker {
+                            worker.send(IpcUiRequest::Reconnect);
+                        }
+                    }
                     if invalidates_preview {
                         self.preview.invalidate();
                     }
@@ -309,10 +346,219 @@ impl SettingsApp {
         self.sync_theme_and_lang(ctx);
     }
 
-    fn trigger_reset(&mut self, ctx: &egui::Context) {
+    /// Intercept Alt+F4 / the window X button so unsaved edits are never silently dropped.
+    fn handle_close_request(&mut self, ctx: &egui::Context) {
+        if !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        if self.force_close {
+            // Close already approved (Discard): never veto our own `ViewportCommand::Close`.
+            return;
+        }
+        if self.state.is_dirty() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.close_after_apply = false;
+            self.pending_confirm = Some(ConfirmAction::CloseApp);
+        }
+        // Clean draft: let eframe close; `on_exit` still reverts a live preview if needed.
+    }
+
+    /// Ctrl+S = Apply. Esc inside the confirmation modal is handled by `egui::Modal`.
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.pending_confirm.is_some() {
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S))
+            && self.state.is_dirty()
+            && !self.state.commit_in_flight
+        {
+            // Validation errors are surfaced by `trigger_apply` itself (error banner).
+            self.trigger_apply();
+        }
+    }
+
+    /// "Reload from monitor" / reconnect: confirm first when the draft is dirty.
+    fn request_reload(&mut self) {
+        if self.state.is_dirty() {
+            self.pending_confirm = Some(ConfirmAction::ReloadFromMonitor);
+        } else {
+            self.start_reload();
+        }
+    }
+
+    /// Discard local edits (including a live preview) and re-handshake with the monitor.
+    fn start_reload(&mut self) {
+        let send_revert = if self.state.is_dirty() {
+            self.state.cancel_edits(&self.i18n)
+        } else {
+            false
+        };
+        self.preview.invalidate();
+        self.pending_confirm = None;
+        if let Some(worker) = &self.worker {
+            if send_revert {
+                worker.send(IpcUiRequest::Revert);
+            }
+            self.state.connection = ConnectionMode::Connecting;
+            worker.send(IpcUiRequest::Reconnect);
+        }
+    }
+
+    /// "Reset" asks for confirmation first: the modal lists what will be reset.
+    fn request_reset(&mut self) {
+        self.pending_confirm = Some(ConfirmAction::ResetToDefaults);
+    }
+
+    fn apply_reset(&mut self, ctx: &egui::Context) {
         self.state.reset_to_defaults_preview(&self.i18n);
         self.preview.invalidate();
+        self.pending_confirm = None;
         self.sync_theme_and_lang(ctx);
+    }
+
+    /// Run the deferred close/reload once an in-flight commit has finished.
+    fn resolve_pending_apply_actions(&mut self, ctx: &egui::Context) {
+        if self.state.commit_in_flight {
+            return;
+        }
+        if !self.close_after_apply && !self.reload_after_apply {
+            return;
+        }
+        // A failed/conflicting commit keeps the window open: the banner explains why.
+        let failed = self.state.is_dirty()
+            || self.state.conflict_detail.is_some()
+            || matches!(self.state.status, Some(StatusBanner::Error(_)));
+        let close = std::mem::take(&mut self.close_after_apply);
+        let reload = std::mem::take(&mut self.reload_after_apply);
+        if failed {
+            return;
+        }
+        if close {
+            self.force_close = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if reload {
+            self.start_reload();
+        }
+    }
+
+    /// Localized list of the groups the scoped reset touches.
+    fn reset_scope_list(&self) -> String {
+        RESET_SCOPE_KEYS
+            .iter()
+            .map(|key| self.i18n.t(key))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn resolve_confirm(
+        &mut self,
+        action: ConfirmAction,
+        choice: ConfirmChoice,
+        ctx: &egui::Context,
+    ) {
+        self.pending_confirm = None;
+        match (action, choice) {
+            (_, ConfirmChoice::Cancel) => {}
+            (ConfirmAction::CloseApp, ConfirmChoice::Primary) => {
+                self.close_after_apply = true;
+                self.trigger_apply();
+                self.resolve_pending_apply_actions(ctx);
+            }
+            (ConfirmAction::CloseApp, ConfirmChoice::Secondary) => {
+                // Draft is dropped; `on_exit` reverts a live preview exactly as before.
+                self.force_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            (ConfirmAction::ReloadFromMonitor, ConfirmChoice::Primary) => {
+                self.reload_after_apply = true;
+                self.trigger_apply();
+                self.resolve_pending_apply_actions(ctx);
+            }
+            (ConfirmAction::ReloadFromMonitor, ConfirmChoice::Secondary) => {
+                self.start_reload();
+                self.sync_theme_and_lang(ctx);
+            }
+            (ConfirmAction::ResetToDefaults, ConfirmChoice::Primary) => {
+                self.apply_reset(ctx);
+            }
+            (ConfirmAction::ResetToDefaults, ConfirmChoice::Secondary) => {}
+        }
+    }
+
+    fn show_confirm_modal(&mut self, ctx: &egui::Context) {
+        let Some(action) = self.pending_confirm else {
+            return;
+        };
+        let mut choice: Option<ConfirmChoice> = None;
+        let modal = egui::Modal::new(egui::Id::unique("oxide_settings_confirm")).show(ctx, |ui| {
+            ui.set_max_width(470.0);
+            ui.strong(match action {
+                ConfirmAction::CloseApp | ConfirmAction::ReloadFromMonitor => {
+                    self.i18n.t("modal-unsaved-title")
+                }
+                ConfirmAction::ResetToDefaults => self.i18n.t("modal-reset-title"),
+            });
+            ui.add_space(6.0);
+            match action {
+                ConfirmAction::CloseApp => {
+                    ui.label(self.i18n.t("modal-unsaved-close-body"));
+                }
+                ConfirmAction::ReloadFromMonitor => {
+                    ui.label(self.i18n.t("modal-unsaved-reload-body"));
+                }
+                ConfirmAction::ResetToDefaults => {
+                    let groups = self.reset_scope_list();
+                    ui.label(self.i18n.t_args("modal-reset-body", &[("groups", &groups)]));
+                }
+            }
+            ui.add_space(12.0);
+            ui.with_layout(
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| match action {
+                    ConfirmAction::CloseApp | ConfirmAction::ReloadFromMonitor => {
+                        if ui
+                            .add(egui::Button::new(self.i18n.t("btn-apply")))
+                            .clicked()
+                        {
+                            choice = Some(ConfirmChoice::Primary);
+                        }
+                        if ui
+                            .add(egui::Button::new(self.i18n.t("btn-discard")))
+                            .clicked()
+                        {
+                            choice = Some(ConfirmChoice::Secondary);
+                        }
+                        if ui
+                            .add(egui::Button::new(self.i18n.t("btn-cancel")))
+                            .clicked()
+                        {
+                            choice = Some(ConfirmChoice::Cancel);
+                        }
+                    }
+                    ConfirmAction::ResetToDefaults => {
+                        if ui
+                            .add(egui::Button::new(self.i18n.t("btn-reset")))
+                            .clicked()
+                        {
+                            choice = Some(ConfirmChoice::Primary);
+                        }
+                        if ui
+                            .add(egui::Button::new(self.i18n.t("btn-cancel")))
+                            .clicked()
+                        {
+                            choice = Some(ConfirmChoice::Cancel);
+                        }
+                    }
+                },
+            );
+        });
+        if choice.is_none() && modal.should_close() {
+            // Esc / backdrop click dismisses the modal without doing anything.
+            choice = Some(ConfirmChoice::Cancel);
+        }
+        if let Some(choice) = choice {
+            self.resolve_confirm(action, choice, ctx);
+        }
     }
 }
 
@@ -334,7 +580,12 @@ impl eframe::App for SettingsApp {
             // Delay closing spike_probe until after the layout runs once so we also report scroll_avail_h.
         }
 
+        // Unsaved-changes guards must run before anything else can drop the draft.
+        self.handle_close_request(&ctx);
+        self.handle_shortcuts(&ctx);
+
         self.drain_ipc(&ctx);
+        self.resolve_pending_apply_actions(&ctx);
         self.flush_debounced_preview(&ctx);
         if let Some(at) = self.autostart_recheck_at {
             let now = Instant::now();
@@ -349,7 +600,7 @@ impl eframe::App for SettingsApp {
         let dark = self.applied_dark;
         let backdrop = self.backdrop;
 
-        // 1. Bottom sticky action bar: Apply / Cancel / Reset / Open TOML
+        // 1. Bottom sticky action bar: Apply / Cancel / Reset / Open TOML / Close
         egui::Panel::bottom("settings_bottom_bar")
             .frame(
                 egui::Frame::NONE
@@ -380,9 +631,10 @@ impl eframe::App for SettingsApp {
                             Color32::from_rgb(240, 198, 116),
                             self.i18n.t("status-connecting"),
                         ),
-                        ConnectionMode::Standalone { .. } => {
-                            (Color32::from_rgb(240, 198, 116), "Standalone".to_string())
-                        }
+                        ConnectionMode::Standalone { .. } => (
+                            Color32::from_rgb(240, 198, 116),
+                            self.i18n.t("status-standalone-short"),
+                        ),
                     };
                     let (rect, _) =
                         ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
@@ -419,12 +671,19 @@ impl eframe::App for SettingsApp {
                         }
 
                         if ui.button(self.i18n.t("btn-reset")).clicked() {
-                            self.trigger_reset(&ctx);
+                            self.request_reset();
                         }
 
                         ui.separator();
                         if ui.button(self.i18n.t("btn-open-toml")).clicked() {
                             let _ = open_config_in_notepad(&self.state.config_path);
+                        }
+                        if ui.button(self.i18n.t("btn-close")).clicked() {
+                            if self.state.is_dirty() {
+                                self.pending_confirm = Some(ConfirmAction::CloseApp);
+                            } else {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
                         }
                     });
                 });
@@ -494,11 +753,8 @@ impl eframe::App for SettingsApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui.button(self.i18n.t("btn-reload-from-monitor")).clicked()
-                                        && let Some(worker) = &self.worker
-                                    {
-                                        self.state.connection = ConnectionMode::Connecting;
-                                        worker.send(IpcUiRequest::Reconnect);
+                                    if ui.button(self.i18n.t("btn-reload-from-monitor")).clicked() {
+                                        self.request_reload();
                                     }
                                 },
                             );
@@ -507,7 +763,7 @@ impl eframe::App for SettingsApp {
                     ui.add_space(8.0);
                 }
 
-                // Conflict banner
+                // Conflict banner: localized headline, raw diagnostic behind a disclosure.
                 if let Some(detail) = self.state.conflict_detail.clone() {
                     banner_frame(
                         Color32::from_rgba_unmultiplied(242, 109, 109, 36),
@@ -517,17 +773,25 @@ impl eframe::App for SettingsApp {
                         ui.set_width(ui.available_width());
                         ui.horizontal_wrapped(|ui| {
                             ui.vertical(|ui| {
-                                ui.strong(self.i18n.t("status-conflict"));
-                                ui.weak(detail);
+                                ui.strong(self.i18n.t("status-conflict-title"));
+                                ui.weak(self.i18n.t("status-conflict"));
+                                egui::CollapsingHeader::new(self.i18n.t("btn-details"))
+                                    .id_salt("conflict_detail")
+                                    .show(ui, |ui| {
+                                        ui.monospace(&detail);
+                                    });
                             });
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui.button(self.i18n.t("btn-reload-from-monitor")).clicked()
-                                        && let Some(worker) = &self.worker
+                                    if ui
+                                        .button(self.i18n.t("btn-reload-from-monitor"))
+                                        .clicked()
                                     {
-                                        self.state.conflict_detail = None;
-                                        worker.send(IpcUiRequest::Reconnect);
+                                        self.request_reload();
+                                    }
+                                    if ui.button(self.i18n.t("btn-apply-again")).clicked() {
+                                        self.trigger_apply();
                                     }
                                 },
                             );
@@ -708,6 +972,9 @@ impl eframe::App for SettingsApp {
 
         // Forward any PawnIO helper click from this frame right away (no per-frame sends).
         self.flush_pawnio_control();
+
+        // Confirmation modal is drawn last so it sits above every panel.
+        self.show_confirm_modal(&ctx);
     }
 
     fn on_exit(&mut self) {
@@ -717,6 +984,12 @@ impl eframe::App for SettingsApp {
             }
             worker.shutdown();
         }
+    }
+
+    /// Runs even when the window is hidden/minimized (no `ui` call), so a close request
+    /// must be intercepted here as well.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_close_request(ctx);
     }
 }
 

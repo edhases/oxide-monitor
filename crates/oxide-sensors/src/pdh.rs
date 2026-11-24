@@ -4,6 +4,8 @@
 //! paths work on localized Windows installations, and every value is formatted
 //! as [`PDH_FMT_DOUBLE`]. Query handles are closed on drop.
 
+use std::time::{Duration, Instant};
+
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Performance::{
     PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA, PDH_FMT_COUNTERVALUE,
@@ -21,6 +23,44 @@ const MAX_ARRAY_BYTES: u32 = 16 * 1024 * 1024;
 /// Encode a counter path as a NUL-terminated UTF-16 buffer.
 pub(crate) fn wide_null(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Retry gate for a PDH query that failed to open.
+///
+/// Query/counter creation can fail once and succeed later: `--autostart` can run
+/// before the `PhysicalDisk` counter provider has registered its instances, and
+/// a driver update briefly removes them. Without a gate such a one-shot failure
+/// leaves activity empty for the whole session; with it the sampler retries at
+/// most once per interval and never after a success.
+#[derive(Clone, Debug)]
+pub(crate) struct RetryGate {
+    interval: Duration,
+    retry_at: Option<Instant>,
+}
+
+impl RetryGate {
+    pub(crate) const fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            retry_at: None,
+        }
+    }
+
+    /// True when opening may be attempted: no failure recorded yet, or the
+    /// delay after the last failure elapsed.
+    pub(crate) fn due(&self, now: Instant) -> bool {
+        self.retry_at.is_none_or(|retry_at| now >= retry_at)
+    }
+
+    /// Record a failed attempt and schedule the next one.
+    pub(crate) fn failed(&mut self, now: Instant) {
+        self.retry_at = Some(now + self.interval);
+    }
+
+    /// Clear the schedule after a successful open.
+    pub(crate) fn succeeded(&mut self) {
+        self.retry_at = None;
+    }
 }
 
 /// Owns a PDH query handle. Counter handles are children of the query and are
@@ -187,5 +227,25 @@ mod tests {
         assert_eq!(std::mem::offset_of!(PDH_FMT_COUNTERVALUE, CStatus), 0);
         assert_eq!(std::mem::offset_of!(PDH_FMT_COUNTERVALUE, Anonymous), 8);
         assert_eq!(std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>(), 24);
+    }
+
+    #[test]
+    fn retry_gate_opens_immediately_then_waits_after_a_failure() {
+        let now = Instant::now();
+        let mut gate = RetryGate::new(Duration::from_secs(60));
+
+        // Never attempted: allowed right away.
+        assert!(gate.due(now));
+
+        // Open failed: no retry until the interval elapsed.
+        gate.failed(now);
+        assert!(!gate.due(now));
+        assert!(!gate.due(now + Duration::from_secs(59)));
+        assert!(gate.due(now + Duration::from_secs(60)));
+        assert!(gate.due(now + Duration::from_secs(61)));
+
+        // A later success clears the schedule: the retry path stays off.
+        gate.succeeded();
+        assert!(gate.due(now + Duration::from_secs(3600)));
     }
 }

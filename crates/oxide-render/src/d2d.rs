@@ -32,8 +32,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
     DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-    DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
-    IDWriteTextLayout, IDWriteTypography,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteInlineObject,
+    IDWriteTextFormat, IDWriteTextLayout, IDWriteTypography,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::core::{PCWSTR, w};
@@ -74,6 +74,8 @@ struct CachedFonts {
     label: IDWriteTextFormat,
     value: IDWriteTextFormat,
     unit: IDWriteTextFormat,
+    /// Keeps the value format's ellipsis trimming sign alive (it is AddRef'ed by the format).
+    _value_trim_sign: Option<IDWriteInlineObject>,
     /// Stable single-digit width (`"0"`) used as a minimum numeric slot width.
     digit_width_dip: f32,
 }
@@ -329,6 +331,8 @@ impl WidgetRenderer {
         let label = create_text_format(&self.dwrite_factory, &config.typography.label)?;
         let value = create_text_format(&self.dwrite_factory, &config.typography.value)?;
         let unit = create_text_format(&self.dwrite_factory, &config.typography.unit)?;
+        // Truncated values must look truncated: "12…" instead of a plausible-but-wrong "12".
+        let value_trim_sign = set_ellipsis_trimming(&self.dwrite_factory, &value);
         let digit_width_dip = measure_text_width(
             &self.dwrite_factory,
             &value,
@@ -342,6 +346,7 @@ impl WidgetRenderer {
             label,
             value,
             unit,
+            _value_trim_sign: value_trim_sign,
             digit_width_dip,
         });
         Ok(())
@@ -813,42 +818,39 @@ impl WidgetRenderer {
             unit_gap_dip(&item.unit, config)
         };
         let value_w = measure_text_width(&self.dwrite_factory, &fonts.value, &item.value, typo);
-        let value_block_w = value_w + unit_space + unit_w;
-
-        let (label_x, label_max_w, value_x, unit_x) = match config.typography.value_align {
-            ValueAlign::Right => {
-                let vx = (cell.right - value_block_w).max(cell.left);
-                let ux = vx + value_w + unit_space;
-                let lw = (vx - cell.left - 2.0).max(0.0);
-                (cell.left, lw, vx, ux)
-            }
-            ValueAlign::Left => {
-                let lw = if item.label.is_empty() {
-                    0.0
-                } else {
-                    measure_text_width(&self.dwrite_factory, &fonts.label, &item.label, None)
-                        .min(cell.width() * 0.5)
-                };
-                let vx = if lw > 0.0 {
-                    cell.left + lw + 3.0
-                } else {
-                    cell.left
-                };
-                let ux = vx + value_w + unit_space;
-                (cell.left, lw, vx, ux)
-            }
+        // Only `ValueAlign::Left` places the label before the value, so only it needs the
+        // label's natural width; the reserved value+unit block decides everything else.
+        let label_w = if !item.label.is_empty()
+            && matches!(config.typography.value_align, ValueAlign::Left)
+        {
+            measure_text_width(&self.dwrite_factory, &fonts.label, &item.label, None)
+        } else {
+            0.0
         };
+
+        let cols = item_text_columns(
+            config.typography.value_align,
+            cell.width(),
+            label_w,
+            value_w,
+            unit_w,
+            unit_space,
+        );
+
+        let label_x = cell.left;
+        let value_x = cell.left + cols.value_x;
+        let unit_x = cell.left + cols.unit_x;
 
         let h = cell.height().max(1.0);
 
-        if !item.label.is_empty() && label_max_w > 1.0 {
+        if !item.label.is_empty() && cols.label_max_w > 1.0 {
             self.draw_run(
                 &item.label,
                 &fonts.label,
                 None,
                 label_x,
                 cell.top,
-                label_max_w,
+                cols.label_max_w,
                 h,
                 item.label_color,
                 use_shadow.then_some(palette.shadow),
@@ -857,14 +859,13 @@ impl WidgetRenderer {
         }
 
         if !item.value.is_empty() {
-            let max_vw = (cell.right - value_x).max(1.0);
             self.draw_run(
                 &item.value,
                 &fonts.value,
                 typo,
                 value_x,
                 cell.top,
-                max_vw,
+                cols.value_max_w,
                 h,
                 item.value_color,
                 use_shadow.then_some(palette.shadow),
@@ -872,15 +873,14 @@ impl WidgetRenderer {
             );
         }
 
-        if !item.unit.is_empty() && unit_x < cell.right {
-            let max_uw = (cell.right - unit_x).max(1.0);
+        if !item.unit.is_empty() && cols.unit_max_w >= 1.0 {
             self.draw_run(
                 &item.unit,
                 &fonts.unit,
                 None,
                 unit_x,
                 cell.top,
-                max_uw,
+                cols.unit_max_w,
                 h,
                 item.unit_color,
                 use_shadow.then_some(palette.shadow),
@@ -948,18 +948,25 @@ impl WidgetRenderer {
 
         match style {
             SparklineStyle::Bars => {
-                let bar_w = (rect.width() / n as f32).max(1.0);
+                // Bin the sample window into whole pixel columns. Laying out one bar per
+                // sample with a `max(1.0)` width silently dropped everything past ~55% of a
+                // 60-sample window inside a ~32 DIP graph.
+                let bins = sparkline_bins(points, rect.width());
+                if bins.is_empty() {
+                    return;
+                }
+                let bar_w = (rect.width() / bins.len() as f32).max(1.0);
                 let fill_col = color.scale_alpha(fill_alpha.max(0.35));
                 unsafe {
                     self.brush.SetColor(&d2d_color(fill_col));
                 }
-                for (i, &val) in points.iter().enumerate() {
+                for &(x_off, val) in &bins {
                     let norm = ((val - min_val) / span).clamp(0.0, 1.0);
                     let bh = norm * rect.height();
                     if bh < 0.5 {
                         continue;
                     }
-                    let x0 = rect.left + i as f32 * bar_w;
+                    let x0 = rect.left + x_off;
                     let r = D2D_RECT_F {
                         left: x0,
                         top: rect.bottom - bh,
@@ -1212,6 +1219,25 @@ fn create_text_format(
     Ok(format)
 }
 
+/// Give an already-created text format a visible ellipsis trimming sign.
+///
+/// The sign is created from the format itself, so it uses the same font/size/weight and needs
+/// no static wide-string buffer. Returns the inline object so the caller can keep it alive
+/// alongside the format.
+fn set_ellipsis_trimming(
+    factory: &IDWriteFactory,
+    format: &IDWriteTextFormat,
+) -> Option<IDWriteInlineObject> {
+    let sign = unsafe { factory.CreateEllipsisTrimmingSign(format) }.ok()?;
+    let trimming = DWRITE_TRIMMING {
+        granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+        delimiter: 0,
+        delimiterCount: 0,
+    };
+    unsafe { format.SetTrimming(&trimming, Some(&sign)) }.ok()?;
+    Some(sign)
+}
+
 fn create_text_layout(
     factory: &IDWriteFactory,
     format: &IDWriteTextFormat,
@@ -1266,6 +1292,122 @@ fn unit_gap_dip(unit: &str, config: &Config) -> f32 {
     } else {
         2.5
     }
+}
+
+/// Horizontal slots for a widget cell's label / value / unit runs, relative to the cell's
+/// left edge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ItemTextColumns {
+    label_max_w: f32,
+    value_x: f32,
+    value_max_w: f32,
+    unit_x: f32,
+    unit_max_w: f32,
+}
+
+/// Split a widget cell into label / value / unit slots.
+///
+/// The already-measured value+unit block is reserved first and the label only gets whatever
+/// is left over. That way a narrow cell truncates the label (which is designed to absorb it)
+/// instead of trimming the value — `"128"` must not silently become `"12"` with the unit
+/// dropped. When even the block does not fit, the unit keeps its right-edge slot and the
+/// value gets the remaining width; the value text format ellipsizes it visibly.
+fn item_text_columns(
+    align: ValueAlign,
+    cell_w: f32,
+    label_w: f32,
+    value_w: f32,
+    unit_w: f32,
+    unit_space: f32,
+) -> ItemTextColumns {
+    let cell_w = cell_w.max(1.0);
+    let value_w = value_w.max(0.0);
+    let unit_w = unit_w.max(0.0);
+    let gap = if unit_w > 0.0 {
+        unit_space.max(0.0)
+    } else {
+        0.0
+    };
+    let block_w = value_w + gap + unit_w;
+
+    let (label_max_w, value_x) = match align {
+        ValueAlign::Right => {
+            if block_w <= cell_w {
+                let vx = cell_w - block_w;
+                ((vx - 2.0).max(0.0), vx)
+            } else {
+                (0.0, 0.0)
+            }
+        }
+        ValueAlign::Left => {
+            let label_max_w = if label_w <= 0.0 {
+                0.0
+            } else {
+                label_w
+                    .min(cell_w * 0.5)
+                    .min((cell_w - block_w - 3.0).max(0.0))
+            };
+            let vx = if label_max_w > 0.5 {
+                label_max_w + 3.0
+            } else {
+                0.0
+            };
+            (label_max_w, vx)
+        }
+    };
+
+    if value_x + block_w <= cell_w {
+        ItemTextColumns {
+            label_max_w,
+            value_x,
+            value_max_w: value_w,
+            unit_x: value_x + value_w + gap,
+            unit_max_w: unit_w,
+        }
+    } else {
+        // Overflow: the unit keeps the right edge, the value absorbs the shortfall.
+        let unit_x = (cell_w - unit_w).max(value_x);
+        ItemTextColumns {
+            label_max_w: 0.0,
+            value_x,
+            value_max_w: (unit_x - gap - value_x).max(1.0),
+            unit_x,
+            unit_max_w: (cell_w - unit_x).max(0.0),
+        }
+    }
+}
+
+/// Bin a sparkline sample window into at most `ceil(width_px)` columns.
+///
+/// Each returned entry is `(column_left_offset_px, column_value)`, relative to the graph's
+/// left edge; the final column always ends at `width_px`, so the newest sample is visible at
+/// the far right even when the window holds many more samples than there are pixels. Columns
+/// aggregate their samples with `max` so peaks survive downsampling.
+///
+/// Returns an empty vector for empty input or a non-positive width.
+fn sparkline_bins(samples: &[f32], width_px: f32) -> Vec<(f32, f32)> {
+    if samples.is_empty() || !width_px.is_finite() || width_px < 1.0 {
+        return Vec::new();
+    }
+    let n = samples.len();
+    let cols = (width_px.ceil() as usize).max(1);
+    // Never produce more columns than samples: a column with no sample must not render.
+    let bins = n.min(cols);
+    let mut out = Vec::with_capacity(bins);
+
+    for b in 0..bins {
+        // Integer partition so every bin owns at least one sample and the last bin owns the
+        // newest one (`start < end` because `n >= bins`).
+        let start = b * n / bins;
+        let end = ((b + 1) * n / bins).min(n);
+        let value = samples[start..end]
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, f32::max);
+        let x0 = width_px * b as f32 / bins as f32;
+        out.push((x0, value));
+    }
+    out
 }
 
 fn d2d_color(c: Rgba) -> D2D1_COLOR_F {
@@ -1592,6 +1734,23 @@ mod tests {
     }
 
     #[test]
+    fn value_format_gets_a_visible_ellipsis_trimming_sign() {
+        let renderer = WidgetRenderer::new(64, 24).unwrap();
+        let spec = FontSpec {
+            family: "Segoe UI".into(),
+            size_pt: 9.0,
+            weight: 600,
+            italic: false,
+            color: oxide_core::ColorSpec::ThemeValue,
+        };
+        let fmt = create_text_format(&renderer.dwrite_factory, &spec).unwrap();
+        assert!(
+            set_ellipsis_trimming(&renderer.dwrite_factory, &fmt).is_some(),
+            "DirectWrite must provide an ellipsis trimming sign on this system"
+        );
+    }
+
+    #[test]
     fn golden_render_is_deterministic_across_runs() {
         let mut renderer = WidgetRenderer::new(294, 35).unwrap();
         let (snap, history) = mock_snapshot();
@@ -1741,5 +1900,80 @@ mod tests {
         assert!(frame.width >= 200);
         assert_eq!(frame.height, 42);
         assert!(count_nonzero_alpha(frame.bgra_premultiplied) > 500);
+    }
+
+    #[test]
+    fn sparkline_bins_keeps_newest_sample_at_right_edge() {
+        let mut samples = vec![10.0; 60];
+        samples[59] = 100.0;
+
+        let bins = sparkline_bins(&samples, 32.0);
+        assert_eq!(bins.len(), 32, "one bin per ceil(width) column");
+
+        let (last_x, last_val) = *bins.last().unwrap();
+        assert_eq!(last_val, 100.0, "newest sample must own the last column");
+        assert!(last_x < 32.0 && last_x >= 31.0, "last column left edge");
+        // The last column spans to the graph's right edge.
+        let bar_w = 32.0 / bins.len() as f32;
+        assert!((last_x + bar_w - 32.0).abs() < 0.01);
+
+        // Every column is non-empty and starts where the previous one ended.
+        for (i, &(x, _)) in bins.iter().enumerate() {
+            assert!((x - i as f32 * bar_w).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn sparkline_bins_flat_series_gives_flat_bars() {
+        let samples = vec![42.5; 60];
+        let bins = sparkline_bins(&samples, 36.0);
+        assert_eq!(bins.len(), 36);
+        assert!(bins.iter().all(|&(_, v)| v == 42.5));
+    }
+
+    #[test]
+    fn sparkline_bins_handles_empty_and_few_samples() {
+        assert!(sparkline_bins(&[], 32.0).is_empty());
+        assert!(sparkline_bins(&[1.0, 2.0], 0.0).is_empty());
+
+        // Fewer samples than pixels: bars keep their own column and the newest stays rightmost.
+        let bins = sparkline_bins(&[1.0, 2.0, 3.0], 100.0);
+        assert_eq!(bins.len(), 3);
+        assert_eq!(bins.last().unwrap().1, 3.0);
+        let bar_w = 100.0 / 3.0;
+        assert!((bins[2].0 + bar_w - 100.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn item_text_columns_reserves_value_and_unit_before_label() {
+        // Wide right-aligned cell: value+unit hug the right edge, label gets the rest.
+        let c = item_text_columns(ValueAlign::Right, 120.0, 40.0, 20.0, 10.0, 2.5);
+        assert!((c.value_x - (120.0 - 32.5)).abs() < 0.01);
+        assert!((c.value_max_w - 20.0).abs() < 0.01);
+        assert!((c.unit_x - (c.value_x + 22.5)).abs() < 0.01);
+        assert!((c.unit_max_w - 10.0).abs() < 0.01);
+        assert!((c.label_max_w - (c.value_x - 2.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn item_text_columns_narrow_cell_truncates_label_not_value() {
+        // 30 px cell, value+unit block is 60 px: unit keeps the right edge, value gets the
+        // remaining width (and its format ellipsizes it), label is dropped entirely.
+        let c = item_text_columns(ValueAlign::Left, 30.0, 40.0, 50.0, 10.0, 2.5);
+        assert_eq!(c.label_max_w, 0.0);
+        assert_eq!(c.value_x, 0.0);
+        assert!((c.unit_x - 20.0).abs() < 0.01);
+        assert!((c.value_max_w - 17.5).abs() < 0.01, "{}", c.value_max_w);
+        assert!((c.unit_max_w - 10.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn item_text_columns_left_align_caps_label_to_leave_room_for_value() {
+        // Label would want 40 px in a 60 px cell, but value+unit needs 32.5 + gap.
+        let c = item_text_columns(ValueAlign::Left, 60.0, 40.0, 20.0, 10.0, 2.5);
+        assert!(c.value_x + c.value_max_w + 2.5 + c.unit_max_w <= 60.0 + 0.01);
+        assert!(c.label_max_w >= 20.0 && c.label_max_w <= 40.0);
+        assert_eq!(c.value_max_w, 20.0);
+        assert_eq!(c.unit_max_w, 10.0);
     }
 }

@@ -72,7 +72,7 @@ pub fn ui(
         for idx in 0..count {
             let selected = tab_state.selected_idx == idx;
             let item = &mut state.draft.items[idx];
-            let source_summary = metric_source_short(&item.effective_source());
+            let source_summary = metric_source_short(&item.effective_source(), i18n);
             let swatch = preview_swatch_color(item);
 
             egui::Frame::NONE
@@ -225,7 +225,7 @@ pub fn ui(
                         if ui
                             .add(
                                 egui::TextEdit::singleline(&mut g_text)
-                                    .hint_text("none")
+                                    .hint_text(i18n.t("hint-none"))
                                     .desired_width(140.0),
                             )
                             .changed()
@@ -266,10 +266,10 @@ pub fn ui(
                     let mut next_kind = cur_kind;
                     egui::ComboBox::from_id_salt("item_source_kind")
                         .width(220.0)
-                        .selected_text(metric_source_short(&source))
+                        .selected_text(metric_source_short(&source, i18n))
                         .show_ui(ui, |ui| {
-                            for (k_idx, name) in SOURCE_KIND_LABELS.iter().enumerate() {
-                                ui.selectable_value(&mut next_kind, k_idx, *name);
+                            for (k_idx, key) in SOURCE_KIND_KEYS.iter().enumerate() {
+                                ui.selectable_value(&mut next_kind, k_idx, i18n.t(*key));
                             }
                         });
                     if next_kind != cur_kind {
@@ -549,23 +549,23 @@ fn alias_map_editor(
     changed
 }
 
-const SOURCE_KIND_LABELS: [&str; 16] = [
-    "Net Upload",
-    "Net Download",
-    "Net Combined",
-    "Net Total Speed",
-    "Net Today Traffic",
-    "CPU Usage",
-    "CPU Frequency",
-    "CPU Temperature",
-    "Memory Usage",
-    "GPU Usage",
-    "GPU Temperature",
-    "GPU VRAM",
-    "Disk Temperature",
-    "Disk Activity",
-    "Disk Throughput",
-    "Separator",
+const SOURCE_KIND_KEYS: [&str; 16] = [
+    "source-net-up",
+    "source-net-down",
+    "source-net-combined",
+    "source-net-total-speed",
+    "source-net-today",
+    "source-cpu-usage",
+    "source-cpu-freq",
+    "source-cpu-temp",
+    "source-memory-usage",
+    "source-gpu-usage",
+    "source-gpu-temp",
+    "source-gpu-vram",
+    "source-disk-temp",
+    "source-disk-activity",
+    "source-disk-throughput",
+    "source-separator",
 ];
 
 fn source_kind_index(src: &MetricSource) -> usize {
@@ -637,25 +637,56 @@ fn default_source_for_kind(idx: usize) -> MetricSource {
     }
 }
 
-fn metric_source_short(src: &MetricSource) -> String {
-    match src {
-        MetricSource::NetUp { .. } => "Net Upload".into(),
-        MetricSource::NetDown { .. } => "Net Download".into(),
-        MetricSource::NetCombined { .. } => "Net Combined".into(),
-        MetricSource::NetTotalSpeed { .. } => "Net Total Speed".into(),
-        MetricSource::NetTodayTotal { .. } => "Net Today Traffic".into(),
-        MetricSource::CpuUsage => "CPU Usage".into(),
-        MetricSource::CpuFreq => "CPU Frequency".into(),
-        MetricSource::CpuTemp { .. } => "CPU Temperature".into(),
-        MetricSource::MemoryUsage { .. } => "Memory Usage".into(),
-        MetricSource::GpuUsage { .. } => "GPU Usage".into(),
-        MetricSource::GpuTemp { .. } => "GPU Temperature".into(),
-        MetricSource::GpuVram { .. } => "GPU VRAM".into(),
-        MetricSource::DiskTemp { .. } => "Disk Temperature".into(),
-        MetricSource::DiskActivity { .. } => "Disk Activity".into(),
-        MetricSource::DiskThroughput { .. } => "Disk Throughput".into(),
-        MetricSource::ExternalSensor { provider, sensor } => format!("{provider}:{sensor}"),
-        MetricSource::Separator => "Separator".into(),
+fn metric_source_short(src: &MetricSource, i18n: &SettingsI18n) -> String {
+    let key = match src {
+        MetricSource::NetUp { .. } => "source-net-up",
+        MetricSource::NetDown { .. } => "source-net-down",
+        MetricSource::NetCombined { .. } => "source-net-combined",
+        MetricSource::NetTotalSpeed { .. } => "source-net-total-speed",
+        MetricSource::NetTodayTotal { .. } => "source-net-today",
+        MetricSource::CpuUsage => "source-cpu-usage",
+        MetricSource::CpuFreq => "source-cpu-freq",
+        MetricSource::CpuTemp { .. } => "source-cpu-temp",
+        MetricSource::MemoryUsage { .. } => "source-memory-usage",
+        MetricSource::GpuUsage { .. } => "source-gpu-usage",
+        MetricSource::GpuTemp { .. } => "source-gpu-temp",
+        MetricSource::GpuVram { .. } => "source-gpu-vram",
+        MetricSource::DiskTemp { .. } => "source-disk-temp",
+        MetricSource::DiskActivity { .. } => "source-disk-activity",
+        MetricSource::DiskThroughput { .. } => "source-disk-throughput",
+        MetricSource::ExternalSensor { provider, sensor } => {
+            return format!("{provider}:{sensor}");
+        }
+        MetricSource::Separator => "source-separator",
+    };
+    i18n.t(key)
+}
+
+/// Fluent key for a [`SparklinePlacement`] dropdown option.
+fn sparkline_placement_key(placement: SparklinePlacement) -> &'static str {
+    match placement {
+        SparklinePlacement::Background => "placement-background",
+        SparklinePlacement::InlineRight => "placement-inline-right",
+        SparklinePlacement::InlineLeft => "placement-inline-left",
+    }
+}
+
+/// Fluent key for a [`SparklineStyle`] dropdown option (shared by "Graph only").
+fn sparkline_style_key(style: SparklineStyle) -> &'static str {
+    match style {
+        SparklineStyle::Area => "style-area",
+        SparklineStyle::Line => "style-line",
+        SparklineStyle::Bars => "style-bars",
+    }
+}
+
+/// Fluent key for a [`ProgressStyle`] dropdown option.
+fn progress_style_key(style: ProgressStyle) -> &'static str {
+    match style {
+        ProgressStyle::BarBottom => "progress-bar-bottom",
+        ProgressStyle::BarBackground => "progress-bar-background",
+        ProgressStyle::BarInline => "progress-bar-inline",
+        ProgressStyle::RadialRing => "progress-radial-ring",
     }
 }
 
@@ -679,16 +710,20 @@ fn edit_source_suboptions(
                     .selected_text(if is_auto {
                         i18n.t("field-auto")
                     } else if is_name {
-                        "Name".into()
+                        i18n.t("adapter-target-name")
                     } else {
-                        "LUID".into()
+                        i18n.t("adapter-target-luid")
                     })
                     .show_ui(ui, |ui| {
                         if ui.selectable_label(is_auto, i18n.t("field-auto")).clicked() {
                             *adapter = AdapterTarget::Auto;
                             changed = true;
                         }
-                        if ui.selectable_label(is_name, "Name").clicked() && !is_name {
+                        if ui
+                            .selectable_label(is_name, i18n.t("adapter-target-name"))
+                            .clicked()
+                            && !is_name
+                        {
                             *adapter = AdapterTarget::Name(String::new());
                             changed = true;
                         }
@@ -705,8 +740,14 @@ fn edit_source_suboptions(
         }
         MetricSource::CpuTemp { source: src } => {
             ui.label(i18n.t("field-item-target"));
+            let cpu_key = match src {
+                CpuTempSource::Auto => "cpu-temp-auto",
+                CpuTempSource::Acpi => "cpu-temp-acpi",
+                CpuTempSource::Provider => "cpu-temp-provider",
+                CpuTempSource::Off => "cpu-temp-off",
+            };
             egui::ComboBox::from_id_salt("item_cpu_temp_src")
-                .selected_text(format!("{src:?}"))
+                .selected_text(i18n.t(cpu_key))
                 .show_ui(ui, |ui| {
                     for (val, key) in [
                         (CpuTempSource::Auto, "cpu-temp-auto"),
@@ -723,15 +764,23 @@ fn edit_source_suboptions(
         }
         MetricSource::MemoryUsage { display_as } => {
             ui.label(i18n.t("field-item-target"));
+            let mem_key = match display_as {
+                MemoryDisplayMode::Percent => "memory-display-percent",
+                MemoryDisplayMode::UsedGb => "memory-display-used-gb",
+                MemoryDisplayMode::UsedTotalGb => "memory-display-used-total-gb",
+            };
             egui::ComboBox::from_id_salt("item_mem_mode")
-                .selected_text(format!("{display_as:?}"))
+                .selected_text(i18n.t(mem_key))
                 .show_ui(ui, |ui| {
-                    for (val, label) in [
-                        (MemoryDisplayMode::Percent, "Percent (%)"),
-                        (MemoryDisplayMode::UsedGb, "Used GB"),
-                        (MemoryDisplayMode::UsedTotalGb, "Used / Total GB"),
+                    for (val, key) in [
+                        (MemoryDisplayMode::Percent, "memory-display-percent"),
+                        (MemoryDisplayMode::UsedGb, "memory-display-used-gb"),
+                        (
+                            MemoryDisplayMode::UsedTotalGb,
+                            "memory-display-used-total-gb",
+                        ),
                     ] {
-                        if ui.selectable_value(display_as, val, label).changed() {
+                        if ui.selectable_value(display_as, val, i18n.t(key)).changed() {
                             changed = true;
                         }
                     }
@@ -744,24 +793,24 @@ fn edit_source_suboptions(
             ui.label(i18n.t("field-item-target"));
             ui.horizontal(|ui| {
                 let kind_label = match target {
-                    GpuTarget::Primary => "Primary",
-                    GpuTarget::Discrete => "Discrete (dGPU)",
-                    GpuTarget::Integrated => "Integrated (iGPU)",
-                    GpuTarget::Index(_) => "Index",
-                    GpuTarget::Luid(_) => "LUID",
+                    GpuTarget::Primary => i18n.t("gpu-target-primary"),
+                    GpuTarget::Discrete => i18n.t("gpu-target-discrete"),
+                    GpuTarget::Integrated => i18n.t("gpu-target-integrated"),
+                    GpuTarget::Index(_) => i18n.t("gpu-target-index"),
+                    GpuTarget::Luid(_) => i18n.t("gpu-target-luid"),
                 };
                 egui::ComboBox::from_id_salt("item_gpu_target")
                     .selected_text(kind_label)
                     .show_ui(ui, |ui| {
-                        for (val, lbl) in [
-                            (GpuTarget::Primary, "Primary"),
-                            (GpuTarget::Discrete, "Discrete (dGPU)"),
-                            (GpuTarget::Integrated, "Integrated (iGPU)"),
-                            (GpuTarget::Index(0), "Index"),
+                        for (val, key) in [
+                            (GpuTarget::Primary, "gpu-target-primary"),
+                            (GpuTarget::Discrete, "gpu-target-discrete"),
+                            (GpuTarget::Integrated, "gpu-target-integrated"),
+                            (GpuTarget::Index(0), "gpu-target-index"),
                         ] {
                             let same =
                                 std::mem::discriminant(target) == std::mem::discriminant(&val);
-                            if ui.selectable_label(same, lbl).clicked() && !same {
+                            if ui.selectable_label(same, i18n.t(key)).clicked() && !same {
                                 *target = val;
                                 changed = true;
                             }
@@ -777,7 +826,7 @@ fn edit_source_suboptions(
         }
         MetricSource::DiskTemp { target } | MetricSource::DiskActivity { target } => {
             ui.label(i18n.t("field-item-target"));
-            if edit_disk_target(ui, "item_disk_target", target) {
+            if edit_disk_target(ui, "item_disk_target", target, i18n) {
                 changed = true;
             }
             ui.end_row();
@@ -785,19 +834,24 @@ fn edit_source_suboptions(
         MetricSource::DiskThroughput { target, dir } => {
             ui.label(i18n.t("field-item-target"));
             ui.horizontal(|ui| {
-                if edit_disk_target(ui, "item_disk_tp_target", target) {
+                if edit_disk_target(ui, "item_disk_tp_target", target, i18n) {
                     changed = true;
                 }
+                let dir_key = match dir {
+                    ThroughputDir::Rw => "dir-rw",
+                    ThroughputDir::Read => "dir-read",
+                    ThroughputDir::Write => "dir-write",
+                };
                 egui::ComboBox::from_id_salt("item_disk_dir")
-                    .width(80.0)
-                    .selected_text(format!("{dir:?}"))
+                    .width(110.0)
+                    .selected_text(i18n.t(dir_key))
                     .show_ui(ui, |ui| {
-                        for (val, lbl) in [
-                            (ThroughputDir::Rw, "R/W"),
-                            (ThroughputDir::Read, "Read"),
-                            (ThroughputDir::Write, "Write"),
+                        for (val, key) in [
+                            (ThroughputDir::Rw, "dir-rw"),
+                            (ThroughputDir::Read, "dir-read"),
+                            (ThroughputDir::Write, "dir-write"),
                         ] {
-                            if ui.selectable_value(dir, val, lbl).changed() {
+                            if ui.selectable_value(dir, val, i18n.t(key)).changed() {
                                 changed = true;
                             }
                         }
@@ -810,24 +864,29 @@ fn edit_source_suboptions(
     changed
 }
 
-fn edit_disk_target(ui: &mut egui::Ui, id_salt: &str, target: &mut DiskTarget) -> bool {
+fn edit_disk_target(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    target: &mut DiskTarget,
+    i18n: &SettingsI18n,
+) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
         let lbl = match target {
-            DiskTarget::Primary => "Primary",
-            DiskTarget::Index(_) => "Index",
-            DiskTarget::Model(_) => "Model",
+            DiskTarget::Primary => i18n.t("disk-target-primary"),
+            DiskTarget::Index(_) => i18n.t("disk-target-index"),
+            DiskTarget::Model(_) => i18n.t("disk-target-model"),
         };
         egui::ComboBox::from_id_salt(id_salt)
             .selected_text(lbl)
             .show_ui(ui, |ui| {
-                for (val, name) in [
-                    (DiskTarget::Primary, "Primary"),
-                    (DiskTarget::Index(0), "Index"),
-                    (DiskTarget::Model(String::new()), "Model"),
+                for (val, key) in [
+                    (DiskTarget::Primary, "disk-target-primary"),
+                    (DiskTarget::Index(0), "disk-target-index"),
+                    (DiskTarget::Model(String::new()), "disk-target-model"),
                 ] {
                     let same = std::mem::discriminant(target) == std::mem::discriminant(&val);
-                    if ui.selectable_label(same, name).clicked() && !same {
+                    if ui.selectable_label(same, i18n.t(key)).clicked() && !same {
                         *target = val;
                         changed = true;
                     }
@@ -908,7 +967,7 @@ fn edit_visual_suboptions(ui: &mut egui::Ui, visual: &mut ItemVisual, i18n: &Set
         } => {
             ui.label(i18n.t("field-placement"));
             egui::ComboBox::from_id_salt("vis_spark_place")
-                .selected_text(format!("{placement:?}"))
+                .selected_text(i18n.t(sparkline_placement_key(*placement)))
                 .show_ui(ui, |ui| {
                     for val in [
                         SparklinePlacement::Background,
@@ -916,7 +975,7 @@ fn edit_visual_suboptions(ui: &mut egui::Ui, visual: &mut ItemVisual, i18n: &Set
                         SparklinePlacement::InlineLeft,
                     ] {
                         if ui
-                            .selectable_value(placement, val, format!("{val:?}"))
+                            .selectable_value(placement, val, i18n.t(sparkline_placement_key(val)))
                             .changed()
                         {
                             changed = true;
@@ -927,7 +986,7 @@ fn edit_visual_suboptions(ui: &mut egui::Ui, visual: &mut ItemVisual, i18n: &Set
 
             ui.label(i18n.t("field-style"));
             egui::ComboBox::from_id_salt("vis_spark_style")
-                .selected_text(format!("{style:?}"))
+                .selected_text(i18n.t(sparkline_style_key(*style)))
                 .show_ui(ui, |ui| {
                     for val in [
                         SparklineStyle::Area,
@@ -935,7 +994,7 @@ fn edit_visual_suboptions(ui: &mut egui::Ui, visual: &mut ItemVisual, i18n: &Set
                         SparklineStyle::Bars,
                     ] {
                         if ui
-                            .selectable_value(style, val, format!("{val:?}"))
+                            .selectable_value(style, val, i18n.t(sparkline_style_key(val)))
                             .changed()
                         {
                             changed = true;
@@ -990,7 +1049,7 @@ fn edit_visual_suboptions(ui: &mut egui::Ui, visual: &mut ItemVisual, i18n: &Set
         } => {
             ui.label(i18n.t("field-style"));
             egui::ComboBox::from_id_salt("vis_prog_style")
-                .selected_text(format!("{style:?}"))
+                .selected_text(i18n.t(progress_style_key(*style)))
                 .show_ui(ui, |ui| {
                     for val in [
                         ProgressStyle::BarBottom,
@@ -999,7 +1058,7 @@ fn edit_visual_suboptions(ui: &mut egui::Ui, visual: &mut ItemVisual, i18n: &Set
                         ProgressStyle::RadialRing,
                     ] {
                         if ui
-                            .selectable_value(style, val, format!("{val:?}"))
+                            .selectable_value(style, val, i18n.t(progress_style_key(val)))
                             .changed()
                         {
                             changed = true;
@@ -1038,7 +1097,7 @@ fn edit_visual_suboptions(ui: &mut egui::Ui, visual: &mut ItemVisual, i18n: &Set
         } => {
             ui.label(i18n.t("field-style"));
             egui::ComboBox::from_id_salt("vis_graph_style")
-                .selected_text(format!("{style:?}"))
+                .selected_text(i18n.t(sparkline_style_key(*style)))
                 .show_ui(ui, |ui| {
                     for val in [
                         SparklineStyle::Area,
@@ -1046,7 +1105,7 @@ fn edit_visual_suboptions(ui: &mut egui::Ui, visual: &mut ItemVisual, i18n: &Set
                         SparklineStyle::Bars,
                     ] {
                         if ui
-                            .selectable_value(style, val, format!("{val:?}"))
+                            .selectable_value(style, val, i18n.t(sparkline_style_key(val)))
                             .changed()
                         {
                             changed = true;
@@ -1094,7 +1153,7 @@ fn edit_visual_suboptions(ui: &mut egui::Ui, visual: &mut ItemVisual, i18n: &Set
             }
             ui.end_row();
 
-            ui.label("Secondary color");
+            ui.label(i18n.t("field-secondary-color"));
             let mut has_sec = secondary_color.is_some();
             ui.horizontal(|ui| {
                 if ui.checkbox(&mut has_sec, "").changed() {
@@ -1230,7 +1289,7 @@ fn edit_color_rule_details(
             ui.end_row();
         }
         Some(ColorRule::Steps { stops }) => {
-            ui.label("Stops");
+            ui.label(i18n.t("field-color-stops"));
             if edit_color_stops(ui, stops, i18n) {
                 changed = true;
             }
@@ -1238,25 +1297,25 @@ fn edit_color_rule_details(
         }
         Some(ColorRule::Gradient { space, stops }) => {
             ui.label(i18n.t("field-color-space"));
+            let space_key = match space {
+                ColorSpace::Oklab => "color-space-oklab",
+                ColorSpace::Srgb => "color-space-srgb",
+            };
             egui::ComboBox::from_id_salt("item_grad_space")
-                .selected_text(format!("{space:?}"))
+                .selected_text(i18n.t(space_key))
                 .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_value(space, ColorSpace::Oklab, "OKLab")
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    if ui
-                        .selectable_value(space, ColorSpace::Srgb, "sRGB")
-                        .changed()
-                    {
-                        changed = true;
+                    for (val, key) in [
+                        (ColorSpace::Oklab, "color-space-oklab"),
+                        (ColorSpace::Srgb, "color-space-srgb"),
+                    ] {
+                        if ui.selectable_value(space, val, i18n.t(key)).changed() {
+                            changed = true;
+                        }
                     }
                 });
             ui.end_row();
 
-            ui.label("Stops");
+            ui.label(i18n.t("field-color-stops"));
             if edit_color_stops(ui, stops, i18n) {
                 changed = true;
             }
@@ -1353,4 +1412,80 @@ fn preview_swatch_color(item: &ItemConfig) -> Color32 {
             .unwrap_or(Rgba::rgb(0xD8, 0xDC, 0xE6)),
     };
     Color32::from_rgba_unmultiplied(rgba.r, rgba.g, rgba.b, rgba.a)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enum_option_keys_exist_in_uk_en_ru() {
+        let mut keys: Vec<&'static str> = SOURCE_KIND_KEYS.to_vec();
+        for placement in [
+            SparklinePlacement::Background,
+            SparklinePlacement::InlineRight,
+            SparklinePlacement::InlineLeft,
+        ] {
+            keys.push(sparkline_placement_key(placement));
+        }
+        for style in [
+            SparklineStyle::Area,
+            SparklineStyle::Line,
+            SparklineStyle::Bars,
+        ] {
+            keys.push(sparkline_style_key(style));
+        }
+        for style in [
+            ProgressStyle::BarBottom,
+            ProgressStyle::BarBackground,
+            ProgressStyle::BarInline,
+            ProgressStyle::RadialRing,
+        ] {
+            keys.push(progress_style_key(style));
+        }
+        keys.extend([
+            "adapter-target-name",
+            "adapter-target-luid",
+            "memory-display-percent",
+            "memory-display-used-gb",
+            "memory-display-used-total-gb",
+            "gpu-target-primary",
+            "gpu-target-discrete",
+            "gpu-target-integrated",
+            "gpu-target-index",
+            "gpu-target-luid",
+            "disk-target-primary",
+            "disk-target-index",
+            "disk-target-model",
+            "dir-rw",
+            "dir-read",
+            "dir-write",
+            "field-secondary-color",
+            "field-color-stops",
+            "color-space-oklab",
+            "color-space-srgb",
+        ]);
+
+        for lang in ["uk", "en", "ru"] {
+            let i18n = SettingsI18n::new(lang);
+            for key in &keys {
+                assert_ne!(i18n.t(key), *key, "missing `{key}` in `{lang}`");
+            }
+        }
+    }
+
+    #[test]
+    fn metric_source_short_is_localized_and_preserves_external_names() {
+        let uk = SettingsI18n::new("uk");
+        let en = SettingsI18n::new("en");
+        assert_ne!(
+            metric_source_short(&MetricSource::CpuUsage, &uk),
+            metric_source_short(&MetricSource::CpuUsage, &en)
+        );
+        let external = MetricSource::ExternalSensor {
+            provider: "LHM".into(),
+            sensor: "Tctl".into(),
+        };
+        assert_eq!(metric_source_short(&external, &uk), "LHM:Tctl");
+    }
 }

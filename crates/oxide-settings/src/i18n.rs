@@ -304,4 +304,110 @@ mod tests {
             assert!(err.contains("timeout"));
         }
     }
+
+    /// Every source file that renders user-visible text.
+    const APP_SOURCES: &[&str] = &[
+        include_str!("main.rs"),
+        include_str!("state.rs"),
+        include_str!("i18n.rs"),
+        include_str!("ipc_worker.rs"),
+        include_str!("preview.rs"),
+        include_str!("theme.rs"),
+        include_str!("win32_host.rs"),
+        include_str!("tabs/mod.rs"),
+        include_str!("tabs/general_presets.rs"),
+        include_str!("tabs/items_aliases.rs"),
+        include_str!("tabs/layout_surface.rs"),
+        include_str!("tabs/sources.rs"),
+        include_str!("tabs/taskbar_interactions.rs"),
+        include_str!("tabs/typography_format.rs"),
+        include_str!("tabs/flyout_gamemode.rs"),
+    ];
+
+    /// Extract every literal key passed directly to `Localizer::text` / `t_args`.
+    fn collect_direct_keys(out: &mut std::collections::BTreeSet<&'static str>) {
+        for src in APP_SOURCES {
+            let src: &'static str = src;
+            for pat in [".t(\"", ".t_args(\""] {
+                let mut cursor = 0;
+                while let Some(rel) = src[cursor..].find(pat) {
+                    let start = cursor + rel + pat.len();
+                    let Some(end_rel) = src[start..].find('"') else {
+                        break;
+                    };
+                    let key = &src[start..start + end_rel];
+                    if !key.is_empty() && !key.contains('{') && !key.contains(' ') {
+                        out.insert(key);
+                    }
+                    cursor = start + end_rel;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_key_used_by_the_app_exists_in_uk_en_ru() {
+        let mut keys = std::collections::BTreeSet::new();
+        collect_direct_keys(&mut keys);
+
+        // Keys reached indirectly through helpers instead of a literal at the call site.
+        for tab_key in [
+            "nav-general",
+            "nav-items",
+            "nav-sources",
+            "nav-layout",
+            "nav-typography",
+            "nav-taskbar",
+            "nav-flyout",
+        ] {
+            keys.insert(tab_key);
+        }
+        for key in crate::state::RESET_SCOPE_KEYS {
+            keys.insert(key);
+        }
+
+        assert!(
+            keys.len() > 150,
+            "source scan found too few i18n keys ({}) — did the scan break?",
+            keys.len()
+        );
+
+        let mut dynamic: Vec<String> = Vec::new();
+        for preset in [
+            "classic-2row",
+            "minimal-1row",
+            "gamer-sparklines",
+            "win11-fluent",
+            "vertical-stack",
+        ] {
+            dynamic.push(format!("preset-{preset}"));
+            dynamic.push(format!("preset-{preset}-desc"));
+        }
+
+        for lang in ["uk", "en", "ru"] {
+            let i18n = SettingsI18n::new(lang);
+            let all_keys = keys
+                .iter()
+                .copied()
+                .chain(dynamic.iter().map(|s| s.as_str()));
+            for key in all_keys {
+                let text = i18n.t(key);
+                assert_ne!(text, key, "missing i18n key `{key}` in locale `{lang}`");
+                assert!(
+                    !text.trim().is_empty(),
+                    "empty i18n key `{key}` in locale `{lang}`"
+                );
+            }
+            let reset_body = i18n.t_args("modal-reset-body", &[("groups", "A, B")]);
+            assert!(
+                reset_body.contains("A, B"),
+                "modal-reset-body must interpolate groups in `{lang}`: {reset_body}"
+            );
+            let revision = i18n.t_args("field-config-revision", &[("rev", "7")]);
+            assert!(
+                revision.contains('7'),
+                "field-config-revision must interpolate rev in `{lang}`: {revision}"
+            );
+        }
+    }
 }
