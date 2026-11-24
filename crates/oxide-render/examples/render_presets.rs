@@ -138,6 +138,8 @@ fn sample_telemetry() -> (Snapshot, HistoryStore) {
         index: Some(0),
         is_nvme: true,
         activity_pct: Some(4.0),
+        read_bps: None,
+        write_bps: None,
         temp_c: Some(41.0),
         temp_source: TempSource::Nvme,
     }];

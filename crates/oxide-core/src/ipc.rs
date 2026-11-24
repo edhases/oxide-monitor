@@ -72,6 +72,11 @@ pub struct DiskSampleDto {
     pub index: Option<u32>,
     pub is_nvme: bool,
     pub activity_pct: Option<f32>,
+    /// Instantaneous read/write throughput in bytes/sec; optional for older peers.
+    #[serde(default)]
+    pub read_bps: Option<f64>,
+    #[serde(default)]
+    pub write_bps: Option<f64>,
     pub temp_c: Option<f32>,
     pub temp_source: String,
 }
@@ -194,6 +199,8 @@ fn disk_to_dto(d: &DiskSample) -> DiskSampleDto {
         index: d.index,
         is_nvme: d.is_nvme,
         activity_pct: d.activity_pct,
+        read_bps: d.read_bps,
+        write_bps: d.write_bps,
         temp_c: d.temp_c,
         temp_source: d.temp_source.as_str().to_string(),
     }
@@ -205,6 +212,8 @@ fn dto_to_disk(d: &DiskSampleDto) -> DiskSample {
         index: d.index,
         is_nvme: d.is_nvme,
         activity_pct: d.activity_pct,
+        read_bps: d.read_bps,
+        write_bps: d.write_bps,
         temp_c: d.temp_c,
         temp_source: parse_temp_source(&d.temp_source),
     }

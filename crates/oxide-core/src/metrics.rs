@@ -105,6 +105,9 @@ pub struct DiskSample {
     pub index: Option<u32>,
     pub is_nvme: bool,
     pub activity_pct: Option<f32>,
+    /// Instantaneous read/write throughput (PDH `Disk Read/Write Bytes/sec`), bytes per second.
+    pub read_bps: Option<f64>,
+    pub write_bps: Option<f64>,
     pub temp_c: Option<f32>,
     pub temp_source: TempSource,
 }

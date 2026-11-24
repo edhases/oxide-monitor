@@ -450,8 +450,7 @@ impl ItemConfig {
             rule.normalize();
         }
         if let Some(grid) = &mut self.grid {
-            grid.row_span = grid.row_span.clamp(1, 8);
-            grid.col_span = grid.col_span.clamp(1, 16);
+            crate::grid::normalize_slot(grid);
         }
         match &mut self.visual {
             ItemVisual::Text => {}

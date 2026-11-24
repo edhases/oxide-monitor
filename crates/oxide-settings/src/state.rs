@@ -22,6 +22,7 @@ pub const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(45);
 pub enum SettingsTab {
     GeneralAndPresets,
     ItemsAndAliases,
+    Constructor,
     Sources,
     LayoutAndSurface,
     TypographyAndFormat,
@@ -30,9 +31,10 @@ pub enum SettingsTab {
 }
 
 impl SettingsTab {
-    pub const ALL: [SettingsTab; 7] = [
+    pub const ALL: [SettingsTab; 8] = [
         Self::GeneralAndPresets,
         Self::ItemsAndAliases,
+        Self::Constructor,
         Self::Sources,
         Self::LayoutAndSurface,
         Self::TypographyAndFormat,
@@ -44,6 +46,7 @@ impl SettingsTab {
         match self {
             Self::GeneralAndPresets => "nav-general",
             Self::ItemsAndAliases => "nav-items",
+            Self::Constructor => "constructor-tab",
             Self::Sources => "nav-sources",
             Self::LayoutAndSurface => "nav-layout",
             Self::TypographyAndFormat => "nav-typography",
@@ -56,6 +59,7 @@ impl SettingsTab {
         match name.trim().to_ascii_lowercase().as_str() {
             "general" | "presets" => Some(Self::GeneralAndPresets),
             "items" | "aliases" => Some(Self::ItemsAndAliases),
+            "constructor" | "widget" | "designer" => Some(Self::Constructor),
             "sources" | "providers" => Some(Self::Sources),
             "layout" | "surface" => Some(Self::LayoutAndSurface),
             "typography" | "format" => Some(Self::TypographyAndFormat),
@@ -501,6 +505,8 @@ pub fn sample_telemetry(stress: f32) -> (Snapshot, HistoryStore) {
         index: Some(0),
         is_nvme: true,
         activity_pct: Some(2.0 + s * 78.0),
+        read_bps: Some(15_000_000.0 + s as f64 * 240_000_000.0),
+        write_bps: Some(4_000_000.0 + s as f64 * 90_000_000.0),
         temp_c: Some(36.0 + s * 38.0),
         temp_source: TempSource::Nvme,
     };

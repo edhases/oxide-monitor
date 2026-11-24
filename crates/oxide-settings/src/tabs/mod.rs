@@ -1,5 +1,6 @@
 //! Modular settings tabs covering all sections of `Config` v2.
 
+pub mod constructor;
 pub mod flyout_gamemode;
 pub mod general_presets;
 pub mod items_aliases;

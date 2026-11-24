@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use crate::color::Rgba;
 use crate::config::{
     Config, CpuTempSource, DiskTarget, GpuTarget, GridSlot, ItemConfig, ItemVisual, MetricSource,
-    SparklineScale,
+    SparklineScale, ThroughputDir,
 };
 use crate::format::{
     FormattedParts, format_bytes, format_freq_parts, format_memory_parts, format_percent_parts,
@@ -337,24 +337,29 @@ fn resolve_metric(
             },
             None => missing_metric(),
         },
-        MetricSource::DiskThroughput { target, .. } => {
-            // Dedicated R/W throughput counters will populate in sensors; fallback to activity %.
-            match select_disk(snapshot, target) {
-                Some((_, disk)) => match disk.activity_pct.filter(|v| v.is_finite()) {
-                    Some(pct) => {
-                        let pct = pct.clamp(0.0, 100.0);
-                        ResolvedMetric {
-                            parts: format_percent_parts(pct, fmt.hide_percent),
-                            numeric: Some(pct),
-                            progress_ratio: Some(pct / 100.0),
-                            quality: DataQuality::Good,
-                        }
-                    }
+        MetricSource::DiskThroughput { target, dir } => match select_disk(snapshot, target) {
+            Some((_, disk)) => {
+                let rate = match dir {
+                    ThroughputDir::Read => disk.read_bps,
+                    ThroughputDir::Write => disk.write_bps,
+                    ThroughputDir::Rw => match (disk.read_bps, disk.write_bps) {
+                        (Some(read), Some(write)) => Some(read + write),
+                        (Some(v), None) | (None, Some(v)) => Some(v),
+                        (None, None) => None,
+                    },
+                };
+                match rate.filter(|v| v.is_finite() && *v >= 0.0) {
+                    Some(bps) => ResolvedMetric {
+                        parts: format_speed_parts(bps, fmt),
+                        numeric: Some(bps as f32),
+                        progress_ratio: None,
+                        quality: DataQuality::Good,
+                    },
                     None => missing_metric(),
-                },
-                None => missing_metric(),
+                }
             }
-        }
+            None => missing_metric(),
+        },
         MetricSource::ExternalSensor { sensor, .. } => {
             if let Some(map) = extra.external_sensors
                 && let Some((val, unit)) = map.get(sensor)
@@ -561,7 +566,7 @@ fn extract_sparkline(
             let idx = select_gpu(snapshot, target).map(|(i, _)| i).unwrap_or(0);
             (Some(SeriesKey::GpuTemp { index: idx }), None, 30.0, 95.0)
         }
-        MetricSource::DiskActivity { target } | MetricSource::DiskThroughput { target, .. } => {
+        MetricSource::DiskActivity { target } => {
             let idx = select_disk(snapshot, target).map(|(i, _)| i).unwrap_or(0);
             (
                 Some(SeriesKey::DiskActivity { index: idx }),
@@ -569,6 +574,27 @@ fn extract_sparkline(
                 0.0,
                 100.0,
             )
+        }
+        MetricSource::DiskThroughput { target, dir } => {
+            let idx = select_disk(snapshot, target).map(|(i, _)| i).unwrap_or(0);
+            let ceiling = history.disk_auto_scale_peak_bps();
+            match dir {
+                ThroughputDir::Read => {
+                    (Some(SeriesKey::DiskRead { index: idx }), None, 0.0, ceiling)
+                }
+                ThroughputDir::Write => (
+                    Some(SeriesKey::DiskWrite { index: idx }),
+                    None,
+                    0.0,
+                    ceiling,
+                ),
+                ThroughputDir::Rw => (
+                    Some(SeriesKey::DiskRead { index: idx }),
+                    Some(SeriesKey::DiskWrite { index: idx }),
+                    0.0,
+                    ceiling,
+                ),
+            }
         }
         MetricSource::DiskTemp { target } => {
             let idx = select_disk(snapshot, target).map(|(i, _)| i).unwrap_or(0);
@@ -740,6 +766,8 @@ mod tests {
             index: Some(0),
             is_nvme: true,
             activity_pct: Some(3.0),
+            read_bps: None,
+            write_bps: None,
             temp_c: Some(41.0),
             temp_source: TempSource::Nvme,
         }];
@@ -765,5 +793,73 @@ mod tests {
         snap.disks[0].temp_c = Some(43.0);
         let model3 = DisplayModelBuilder::build(&config, &snap, &history, &palette, &extra);
         assert_ne!(model1.content_hash, model3.content_hash);
+    }
+
+    #[test]
+    fn disk_throughput_resolves_real_read_write_rates() {
+        let mut config = Config::default();
+        config.items = vec![
+            ItemConfig::new_v2(
+                "read",
+                "R:",
+                MetricSource::DiskThroughput {
+                    target: DiskTarget::Primary,
+                    dir: ThroughputDir::Read,
+                },
+                ItemVisual::Text,
+                None,
+            ),
+            ItemConfig::new_v2(
+                "write",
+                "W:",
+                MetricSource::DiskThroughput {
+                    target: DiskTarget::Primary,
+                    dir: ThroughputDir::Write,
+                },
+                ItemVisual::Text,
+                None,
+            ),
+            ItemConfig::new_v2(
+                "rw",
+                "RW:",
+                MetricSource::DiskThroughput {
+                    target: DiskTarget::Primary,
+                    dir: ThroughputDir::Rw,
+                },
+                ItemVisual::Text,
+                None,
+            ),
+        ];
+
+        let mut snap = Snapshot::default();
+        snap.disks = vec![DiskSample {
+            name: "NVMe".into(),
+            index: Some(0),
+            is_nvme: true,
+            activity_pct: Some(3.0),
+            read_bps: Some(2_000_000.0),
+            write_bps: Some(1_000_000.0),
+            temp_c: Some(41.0),
+            temp_source: TempSource::Nvme,
+        }];
+        snap.disk = snap.disks[0].clone();
+
+        let history = HistoryStore::new();
+        let palette = ThemePalette::dark();
+        let extra = ExtraTelemetry::default();
+        let model = DisplayModelBuilder::build(&config, &snap, &history, &palette, &extra);
+
+        // Default format is Mbps (bits): 2 MB/s = 16 Mb/s, 1 MB/s = 8 Mb/s, sum = 24 Mb/s.
+        assert_eq!(model.items[0].value, "16.0");
+        assert_eq!(model.items[0].unit, "Mb/s");
+        assert_eq!(model.items[1].value, "8.0");
+        assert_eq!(model.items[2].value, "24.0");
+
+        // No throughput counters must render an em dash, not a fake activity percentage.
+        snap.disks[0].read_bps = None;
+        snap.disks[0].write_bps = None;
+        snap.disk = snap.disks[0].clone();
+        let missing = DisplayModelBuilder::build(&config, &snap, &history, &palette, &extra);
+        assert_eq!(missing.items[0].value, "—");
     }
 }

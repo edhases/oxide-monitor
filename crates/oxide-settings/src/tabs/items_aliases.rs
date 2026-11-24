@@ -637,7 +637,7 @@ fn default_source_for_kind(idx: usize) -> MetricSource {
     }
 }
 
-fn metric_source_short(src: &MetricSource, i18n: &SettingsI18n) -> String {
+pub(crate) fn metric_source_short(src: &MetricSource, i18n: &SettingsI18n) -> String {
     let key = match src {
         MetricSource::NetUp { .. } => "source-net-up",
         MetricSource::NetDown { .. } => "source-net-down",
@@ -1393,7 +1393,7 @@ fn sync_legacy_item_color(item: &mut ItemConfig) {
     };
 }
 
-fn preview_swatch_color(item: &ItemConfig) -> Color32 {
+pub(crate) fn preview_swatch_color(item: &ItemConfig) -> Color32 {
     let rgba = match &item.color_rule {
         Some(ColorRule::Static {
             color: ColorSpec::Static(c),

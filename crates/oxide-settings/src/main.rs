@@ -28,6 +28,7 @@ use crate::i18n::SettingsI18n;
 use crate::ipc_worker::{IpcUiEvent, IpcUiRequest, IpcWorker};
 use crate::preview::LivePreviewPanel;
 use crate::state::{ConnectionMode, RESET_SCOPE_KEYS, SettingsState, SettingsTab, StatusBanner};
+use crate::tabs::constructor::ConstructorUiState;
 use crate::tabs::flyout_gamemode::FlyoutGameModeUiState;
 use crate::tabs::items_aliases::ItemsAliasesUiState;
 use crate::theme::{apply_fluent_theme, card_frame, load_windows_ui_font};
@@ -155,6 +156,7 @@ fn main() {
                 i18n: SettingsI18n::new(&initial_lang),
                 preview: LivePreviewPanel::new(),
                 items_tab: ItemsAliasesUiState::default(),
+                constructor_tab: ConstructorUiState::default(),
                 flyout_tab: FlyoutGameModeUiState::default(),
                 worker,
                 backdrop,
@@ -186,6 +188,7 @@ struct SettingsApp {
     i18n: SettingsI18n,
     preview: LivePreviewPanel,
     items_tab: ItemsAliasesUiState,
+    constructor_tab: ConstructorUiState,
     flyout_tab: FlyoutGameModeUiState,
     worker: Option<IpcWorker>,
     backdrop: BackdropKind,
@@ -889,6 +892,17 @@ impl eframe::App for SettingsApp {
                             mutated = tabs::items_aliases::ui(
                                 ui,
                                 &mut self.state,
+                                &mut self.items_tab,
+                                &self.i18n,
+                                dark,
+                                backdrop,
+                            );
+                        }
+                        SettingsTab::Constructor => {
+                            mutated = tabs::constructor::ui(
+                                ui,
+                                &mut self.state,
+                                &mut self.constructor_tab,
                                 &mut self.items_tab,
                                 &self.i18n,
                                 dark,

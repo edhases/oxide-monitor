@@ -317,6 +317,7 @@ mod tests {
         include_str!("tabs/mod.rs"),
         include_str!("tabs/general_presets.rs"),
         include_str!("tabs/items_aliases.rs"),
+        include_str!("tabs/constructor.rs"),
         include_str!("tabs/layout_surface.rs"),
         include_str!("tabs/sources.rs"),
         include_str!("tabs/taskbar_interactions.rs"),
@@ -354,6 +355,7 @@ mod tests {
         for tab_key in [
             "nav-general",
             "nav-items",
+            "constructor-tab",
             "nav-sources",
             "nav-layout",
             "nav-typography",
@@ -363,6 +365,17 @@ mod tests {
             keys.insert(tab_key);
         }
         for key in crate::state::RESET_SCOPE_KEYS {
+            keys.insert(key);
+        }
+        // Constructor palette keys resolved through const arrays instead of literals.
+        for key in crate::tabs::constructor::FACET_LABEL_KEYS {
+            keys.insert(key);
+        }
+        for key in crate::tabs::constructor::GROUP_NAME_KEYS {
+            keys.insert(key);
+        }
+        // `t_args` keys whose literal rustfmt splits off the call line.
+        for key in crate::tabs::constructor::ARG_KEYS {
             keys.insert(key);
         }
 

@@ -80,6 +80,13 @@ Do not hard-code English menu/balloon strings; use `Localizer::text`.
   swallowed).
 - Widget placement is clamped to the monitor for every anchor, so the off-screen rect of a
   hidden auto-hide taskbar can never park the widget outside the screen.
+- `layout.mode = grid` places items by `items[].grid` (`row`, `col`, `row_span`, `col_span`)
+  with column-major auto-flow for items without a slot; `oxide_core::grid` owns the editing
+  rules (next free cell, refuse occupied drops, overlap resolution). The Settings
+  «Конструктор» tab builds layouts on top of it.
+- Disk throughput (`disk_throughput`) is real `Disk Read/Write Bytes/sec` PDH data in
+  bytes/sec (`DiskSample::read_bps`/`write_bps`, history series `DiskRead`/`DiskWrite`);
+  missing counters render an em dash instead of the old activity-% fallback.
 - Tray left-click shows (does not toggle); menu has Show/Hide, Flyout, localized Runtime Presets
   submenu (5 built-in presets, immediate apply + persist), Game Mode, Lock position, Task Manager,
   Settings (`oxide-settings.exe` if present next to the exe, else Notepad fallback), Open config,

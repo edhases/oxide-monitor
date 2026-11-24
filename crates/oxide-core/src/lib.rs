@@ -6,6 +6,7 @@ pub mod color;
 pub mod config;
 pub mod display_model;
 pub mod format;
+pub mod grid;
 pub mod history;
 pub mod i18n;
 pub mod inventory;
@@ -41,11 +42,16 @@ pub use format::{
     format_freq_parts, format_memory_parts, format_percent, format_percent_parts, format_speed,
     format_speed_parts, format_temp, format_temp_parts,
 };
+pub use grid::{
+    MAX_GRID_AXIS, columns as grid_columns, enable_grid, next_free_slot, normalize_slot,
+    place_item, resolve_overlaps, rows as grid_rows, slot_is_free, suggested_height_dip,
+};
 pub use history::{HISTORY_LEN, HistorySliceDto, HistoryStore, RingBuffer, SeriesKey};
 pub use i18n::{Language, Localizer};
 pub use inventory::{
-    AdapterDescriptor, CpuDescriptor, DiskBus, DiskDescriptor, ExternalSensorDescriptor,
-    GpuDescriptor, GpuRole, HardwareInventory, ProviderHealth, ProviderStatus, infer_gpu_role,
+    AdapterDescriptor, CpuDescriptor, DiskBus, DiskDescriptor, EntityFacet, EntityGroup,
+    EntityKind, ExternalSensorDescriptor, GpuDescriptor, GpuRole, HardwareInventory,
+    ProviderHealth, ProviderStatus, entity_catalog, infer_gpu_role,
 };
 pub use ipc::{
     IPC_PROTOCOL_VERSION, MAX_IPC_FRAME_BYTES, MonitorDescriptor, MonitorToSettings,

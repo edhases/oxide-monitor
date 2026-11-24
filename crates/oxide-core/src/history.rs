@@ -142,6 +142,8 @@ pub enum SeriesKey {
     GpuTemp { index: usize },
     DiskActivity { index: usize },
     DiskTemp { index: usize },
+    DiskRead { index: usize },
+    DiskWrite { index: usize },
     External { name: String },
 }
 
@@ -159,9 +161,14 @@ pub struct HistoryStore {
     pub gpu_temp: Vec<RingBuffer<f32, HISTORY_LEN>>,
     pub disk_activity: Vec<RingBuffer<f32, HISTORY_LEN>>,
     pub disk_temp: Vec<RingBuffer<f32, HISTORY_LEN>>,
+    /// Per-disk throughput in bytes/sec (plotted as sparklines).
+    pub disk_read: Vec<RingBuffer<f32, HISTORY_LEN>>,
+    pub disk_write: Vec<RingBuffer<f32, HISTORY_LEN>>,
     pub external: BTreeMap<String, RingBuffer<f32, HISTORY_LEN>>,
     /// Smoothly decaying peak for network auto-scaling (bytes/sec).
     net_peak_bps: f32,
+    /// Smoothly decaying peak for disk-throughput auto-scaling (bytes/sec).
+    disk_peak_bps: f32,
 }
 
 impl HistoryStore {
@@ -222,13 +229,26 @@ impl HistoryStore {
         if self.disk_activity.len() < disk_count {
             self.disk_activity.resize_with(disk_count, RingBuffer::new);
             self.disk_temp.resize_with(disk_count, RingBuffer::new);
+            self.disk_read.resize_with(disk_count, RingBuffer::new);
+            self.disk_write.resize_with(disk_count, RingBuffer::new);
         }
+        let mut disk_peak = self.disk_peak_bps;
         if snapshot.disks.is_empty() {
             if let Some(a) = snapshot.disk.activity_pct.filter(|v| v.is_finite()) {
                 self.disk_activity[0].push(a.clamp(0.0, 100.0));
             }
             if let Some(t) = snapshot.disk.temp_c.filter(|v| v.is_finite()) {
                 self.disk_temp[0].push(t);
+            }
+            if let Some(r) = snapshot.disk.read_bps.filter(|v| v.is_finite()) {
+                let r = ((r.max(0.0)) as f32).min(1.0e12);
+                self.disk_read[0].push(r);
+                disk_peak = disk_peak.max(r);
+            }
+            if let Some(w) = snapshot.disk.write_bps.filter(|v| v.is_finite()) {
+                let w = ((w.max(0.0)) as f32).min(1.0e12);
+                self.disk_write[0].push(w);
+                disk_peak = disk_peak.max(w);
             }
         } else {
             for (idx, disk) in snapshot.disks.iter().enumerate() {
@@ -238,8 +258,20 @@ impl HistoryStore {
                 if let Some(t) = disk.temp_c.filter(|v| v.is_finite()) {
                     self.disk_temp[idx].push(t);
                 }
+                if let Some(r) = disk.read_bps.filter(|v| v.is_finite()) {
+                    let r = ((r.max(0.0)) as f32).min(1.0e12);
+                    self.disk_read[idx].push(r);
+                    disk_peak = disk_peak.max(r);
+                }
+                if let Some(w) = disk.write_bps.filter(|v| v.is_finite()) {
+                    let w = ((w.max(0.0)) as f32).min(1.0e12);
+                    self.disk_write[idx].push(w);
+                    disk_peak = disk_peak.max(w);
+                }
             }
         }
+        // 128 KB/s floor keeps a flat idle graph from looking broken.
+        self.disk_peak_bps = (disk_peak * 0.96).max(128_000.0);
     }
 
     pub fn record_external(&mut self, name: &str, value: f32) {
@@ -268,12 +300,18 @@ impl HistoryStore {
             SeriesKey::GpuTemp { index } => self.gpu_temp.get(*index),
             SeriesKey::DiskActivity { index } => self.disk_activity.get(*index),
             SeriesKey::DiskTemp { index } => self.disk_temp.get(*index),
+            SeriesKey::DiskRead { index } => self.disk_read.get(*index),
+            SeriesKey::DiskWrite { index } => self.disk_write.get(*index),
             SeriesKey::External { name } => self.external.get(name),
         }
     }
 
     pub fn net_auto_scale_peak_bps(&self) -> f32 {
         self.net_peak_bps.max(125_000.0)
+    }
+
+    pub fn disk_auto_scale_peak_bps(&self) -> f32 {
+        self.disk_peak_bps.max(128_000.0)
     }
 
     /// Export a compact serializable slice for IPC to `oxide-settings.exe`.
@@ -286,7 +324,10 @@ impl HistoryStore {
             memory_usage: collect(&self.memory_usage),
             gpu_usage: self.gpu_usage.iter().map(collect).collect(),
             disk_activity: self.disk_activity.iter().map(collect).collect(),
+            disk_read: self.disk_read.iter().map(collect).collect(),
+            disk_write: self.disk_write.iter().map(collect).collect(),
             net_peak_bps: self.net_auto_scale_peak_bps(),
+            disk_peak_bps: self.disk_auto_scale_peak_bps(),
         }
     }
 }
@@ -300,7 +341,15 @@ pub struct HistorySliceDto {
     pub memory_usage: Vec<f32>,
     pub gpu_usage: Vec<Vec<f32>>,
     pub disk_activity: Vec<Vec<f32>>,
+    /// Per-disk throughput (bytes/sec); defaults to empty for older peers/records.
+    #[serde(default)]
+    pub disk_read: Vec<Vec<f32>>,
+    #[serde(default)]
+    pub disk_write: Vec<Vec<f32>>,
     pub net_peak_bps: f32,
+    /// Auto-scale peak for disk throughput (bytes/sec); defaults to the floor.
+    #[serde(default)]
+    pub disk_peak_bps: f32,
 }
 
 impl HistoryStore {
@@ -336,7 +385,22 @@ impl HistoryStore {
             }
             store.disk_activity.push(rb);
         }
+        for series in &dto.disk_read {
+            let mut rb = RingBuffer::new();
+            for &v in series {
+                rb.push(v);
+            }
+            store.disk_read.push(rb);
+        }
+        for series in &dto.disk_write {
+            let mut rb = RingBuffer::new();
+            for &v in series {
+                rb.push(v);
+            }
+            store.disk_write.push(rb);
+        }
         store.net_peak_bps = dto.net_peak_bps.max(125_000.0);
+        store.disk_peak_bps = dto.disk_peak_bps.max(128_000.0);
         store
     }
 }

@@ -45,6 +45,9 @@ use windows::core::PCWSTR;
 use crate::pdh::{CounterValue, PdhCounter, PdhQuery, RetryGate, wide_null};
 
 const IDLE_COUNTER: &str = r"\PhysicalDisk(*)\% Idle Time";
+/// Per-disk throughput counters, mapped to the physical disk index like `IDLE_COUNTER`.
+const READ_COUNTER: &str = r"\PhysicalDisk(*)\Disk Read Bytes/sec";
+const WRITE_COUNTER: &str = r"\PhysicalDisk(*)\Disk Write Bytes/sec";
 
 /// Windows enumerates physical drives as `PhysicalDrive0..PhysicalDriveN`.
 /// 32 entries covers every realistic desktop/workstation layout.
@@ -596,6 +599,29 @@ fn group_activity(values: Vec<CounterValue>) -> (BTreeMap<u32, f32>, Option<f32>
     (by_index, total)
 }
 
+/// Split a wildcard rate counter (`Disk Read/Write Bytes/sec`) into per-disk values.
+fn group_rate(values: Vec<CounterValue>) -> (BTreeMap<u32, f64>, Option<f64>) {
+    let mut by_index = BTreeMap::new();
+    let mut total = None;
+
+    for CounterValue { name, value } in values {
+        let rate = value.is_finite().then(|| value.max(0.0));
+        if name.trim().eq_ignore_ascii_case("_Total") {
+            if rate.is_some() {
+                total = rate;
+            }
+            continue;
+        }
+        let Some(index) = parse_instance_index(&name) else {
+            continue;
+        };
+        if let Some(rate) = rate {
+            by_index.insert(index, rate);
+        }
+    }
+    (by_index, total)
+}
+
 fn apply_activities(disks: &mut [DiskSample], activities: &BTreeMap<u32, f32>) {
     for disk in disks {
         if let Some(index) = disk.index {
@@ -604,15 +630,35 @@ fn apply_activities(disks: &mut [DiskSample], activities: &BTreeMap<u32, f32>) {
     }
 }
 
+fn apply_rates(disks: &mut [DiskSample], read: &BTreeMap<u32, f64>, write: &BTreeMap<u32, f64>) {
+    for disk in disks {
+        if let Some(index) = disk.index {
+            disk.read_bps = read.get(&index).copied();
+            disk.write_bps = write.get(&index).copied();
+        }
+    }
+}
+
+/// One PDH collect split into per-disk activity and throughput.
+#[derive(Default)]
+struct CounterSample {
+    activity: BTreeMap<u32, f32>,
+    read: BTreeMap<u32, f64>,
+    write: BTreeMap<u32, f64>,
+    total_activity: Option<f32>,
+    total_read: Option<f64>,
+    total_write: Option<f64>,
+}
+
 /// Pick the disk shown by the single-disk widget.
 ///
 /// Explicit configuration wins, then the first NVMe with a valid temperature,
 /// then the first discovered disk, then an empty `_Total` sample. If the
-/// chosen disk has no per-instance PDH activity, the `_Total` counter is used.
+/// chosen disk has no per-instance PDH values, the `_Total` counters are used.
 fn select_primary(
     disks: &[DiskSample],
     explicit_index: Option<u32>,
-    total_activity: Option<f32>,
+    totals: &CounterSample,
 ) -> DiskSample {
     let preferred =
         explicit_index.and_then(|index| disks.iter().find(|disk| disk.index == Some(index)));
@@ -628,13 +674,21 @@ fn select_primary(
         Some(disk) => {
             let mut primary = disk.clone();
             if primary.activity_pct.is_none() {
-                primary.activity_pct = total_activity;
+                primary.activity_pct = totals.total_activity;
+            }
+            if primary.read_bps.is_none() {
+                primary.read_bps = totals.total_read;
+            }
+            if primary.write_bps.is_none() {
+                primary.write_bps = totals.total_write;
             }
             primary
         }
         None => DiskSample {
             name: "_Total".to_string(),
-            activity_pct: total_activity,
+            activity_pct: totals.total_activity,
+            read_bps: totals.total_read,
+            write_bps: totals.total_write,
             ..DiskSample::default()
         },
     }
@@ -643,6 +697,8 @@ fn select_primary(
 pub(crate) struct DiskSampler {
     query: Option<PdhQuery>,
     idle: Option<PdhCounter>,
+    read: Option<PdhCounter>,
+    write: Option<PdhCounter>,
     pdh_retry: RetryGate,
     primed: bool,
     warned_pdh: bool,
@@ -650,6 +706,8 @@ pub(crate) struct DiskSampler {
     explicit_index: Option<u32>,
     next_rescan: Instant,
     total_activity: Option<f32>,
+    total_read: Option<f64>,
+    total_write: Option<f64>,
     cache: Option<(Instant, Vec<DiskSample>)>,
 }
 
@@ -658,6 +716,8 @@ impl DiskSampler {
         let mut sampler = Self {
             query: None,
             idle: None,
+            read: None,
+            write: None,
             pdh_retry: RetryGate::new(PDH_RETRY_INTERVAL),
             primed: false,
             warned_pdh: false,
@@ -665,6 +725,8 @@ impl DiskSampler {
             explicit_index: disk_index,
             next_rescan: Instant::now(),
             total_activity: None,
+            total_read: None,
+            total_write: None,
             cache: None,
         };
         sampler.open_counters(Instant::now());
@@ -676,18 +738,32 @@ impl DiskSampler {
     ///
     /// Returns `true` when both handles exist. A failed open schedules the next
     /// attempt ([`PDH_RETRY_INTERVAL`]) and leaves activity empty meanwhile.
+    /// The throughput counters are best-effort: activity alone still works when a
+    /// system exposes no `Disk Read/Write Bytes/sec` instances.
     fn open_counters(&mut self, now: Instant) -> bool {
         let query = PdhQuery::open();
         let idle = query
             .as_ref()
             .and_then(|query| query.add_counter(IDLE_COUNTER));
+        let read = query
+            .as_ref()
+            .and_then(|query| query.add_counter(READ_COUNTER));
+        let write = query
+            .as_ref()
+            .and_then(|query| query.add_counter(WRITE_COUNTER));
 
         let opened = query.is_some() && idle.is_some();
         // A query without its counter is useless: drop it instead of keeping a
         // half-open handle around.
-        let (query, idle) = if opened { (query, idle) } else { (None, None) };
+        let (query, idle, read, write) = if opened {
+            (query, idle, read, write)
+        } else {
+            (None, None, None, None)
+        };
         self.query = query;
         self.idle = idle;
+        self.read = read;
+        self.write = write;
         if opened {
             // New query: delta counters need a fresh priming collect.
             self.primed = false;
@@ -702,7 +778,13 @@ impl DiskSampler {
     /// Primary disk for the single-disk widget.
     pub(crate) fn poll(&mut self) -> DiskSample {
         let disks = self.poll_all();
-        select_primary(&disks, self.explicit_index, self.total_activity)
+        let totals = CounterSample {
+            total_activity: self.total_activity,
+            total_read: self.total_read,
+            total_write: self.total_write,
+            ..CounterSample::default()
+        };
+        select_primary(&disks, self.explicit_index, &totals)
     }
 
     /// All discovered physical disks, in `PhysicalDriveN` order.
@@ -725,7 +807,7 @@ impl DiskSampler {
         }
 
         self.refresh_temperatures();
-        let activities = self.sample_activity();
+        let counters = self.sample_counters();
 
         let mut disks: Vec<DiskSample> = self
             .drives
@@ -735,6 +817,8 @@ impl DiskSampler {
                 index: Some(drive.index),
                 is_nvme: drive.is_nvme,
                 activity_pct: None,
+                read_bps: None,
+                write_bps: None,
                 temp_c: drive.temp_c,
                 temp_source: if drive.temp_c.is_some() {
                     TempSource::Nvme
@@ -744,12 +828,15 @@ impl DiskSampler {
             })
             .collect();
 
-        apply_activities(&mut disks, &activities);
+        apply_activities(&mut disks, &counters.activity);
+        apply_rates(&mut disks, &counters.read, &counters.write);
         disks
     }
 
-    fn sample_activity(&mut self) -> BTreeMap<u32, f32> {
+    fn sample_counters(&mut self) -> CounterSample {
         self.total_activity = None;
+        self.total_read = None;
+        self.total_write = None;
         let now = Instant::now();
 
         if self.query.is_none() || self.idle.is_none() {
@@ -762,28 +849,48 @@ impl DiskSampler {
                     debug!("PDH PhysicalDisk counters unavailable");
                     self.warned_pdh = true;
                 }
-                return BTreeMap::new();
+                return CounterSample::default();
             }
         }
 
         let collected = self.query.as_ref().is_some_and(|query| query.collect());
         if !collected {
-            return BTreeMap::new();
+            return CounterSample::default();
         }
 
-        // The first collect only primes delta counters; activity is reported
+        // The first collect only primes delta counters; values are reported
         // from the second poll onwards.
         if !self.primed {
             self.primed = true;
-            return BTreeMap::new();
+            return CounterSample::default();
         }
 
         let Some(values) = self.idle.and_then(|counter| counter.array()) else {
-            return BTreeMap::new();
+            return CounterSample::default();
         };
-        let (activities, total) = group_activity(values);
-        self.total_activity = total;
-        activities
+        let (activity, total_activity) = group_activity(values);
+        let (read, total_read) = self
+            .read
+            .and_then(|counter| counter.array())
+            .map(group_rate)
+            .unwrap_or_default();
+        let (write, total_write) = self
+            .write
+            .and_then(|counter| counter.array())
+            .map(group_rate)
+            .unwrap_or_default();
+
+        self.total_activity = total_activity;
+        self.total_read = total_read;
+        self.total_write = total_write;
+        CounterSample {
+            activity,
+            read,
+            write,
+            total_activity,
+            total_read,
+            total_write,
+        }
     }
 
     fn refresh_temperatures(&mut self) {
@@ -965,6 +1072,13 @@ mod tests {
         }
     }
 
+    fn totals(activity: Option<f32>) -> CounterSample {
+        CounterSample {
+            total_activity: activity,
+            ..CounterSample::default()
+        }
+    }
+
     fn disk(
         index: u32,
         name: &str,
@@ -977,6 +1091,8 @@ mod tests {
             index: Some(index),
             is_nvme,
             activity_pct,
+            read_bps: None,
+            write_bps: None,
             temp_c,
             temp_source: if temp_c.is_some() {
                 TempSource::Nvme
@@ -1199,7 +1315,7 @@ mod tests {
             disk(1, "sata", false, None, Some(7.0)),
         ];
 
-        let primary = select_primary(&disks, Some(1), Some(50.0));
+        let primary = select_primary(&disks, Some(1), &totals(Some(50.0)));
         assert_eq!(primary.index, Some(1));
         assert_eq!(primary.activity_pct, Some(7.0));
         assert_eq!(primary.temp_c, None);
@@ -1213,7 +1329,7 @@ mod tests {
             disk(2, "nvme-temp", true, Some(41.0), Some(3.0)),
         ];
 
-        let primary = select_primary(&disks, Some(9), None);
+        let primary = select_primary(&disks, Some(9), &CounterSample::default());
         assert_eq!(primary.index, Some(2));
     }
 
@@ -1224,7 +1340,7 @@ mod tests {
             disk(4, "usb", false, None, None),
         ];
 
-        let primary = select_primary(&disks, None, Some(42.0));
+        let primary = select_primary(&disks, None, &totals(Some(42.0)));
         assert_eq!(primary.index, Some(3));
         assert_eq!(primary.activity_pct, Some(1.0));
     }
@@ -1232,13 +1348,13 @@ mod tests {
     #[test]
     fn primary_activity_falls_back_to_total() {
         let disks = vec![disk(0, "nvme", true, Some(40.0), None)];
-        let primary = select_primary(&disks, None, Some(12.5));
+        let primary = select_primary(&disks, None, &totals(Some(12.5)));
         assert_eq!(primary.activity_pct, Some(12.5));
     }
 
     #[test]
     fn empty_inventory_yields_total_sample() {
-        let primary = select_primary(&[], None, Some(3.0));
+        let primary = select_primary(&[], None, &totals(Some(3.0)));
         assert_eq!(primary.name, "_Total");
         assert_eq!(primary.index, None);
         assert_eq!(primary.activity_pct, Some(3.0));

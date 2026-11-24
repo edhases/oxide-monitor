@@ -1471,6 +1471,8 @@ mod tests {
             index: Some(0),
             is_nvme: true,
             activity_pct: Some(8.0),
+            read_bps: None,
+            write_bps: None,
             temp_c: Some(42.0),
             temp_source: TempSource::Nvme,
         }];
