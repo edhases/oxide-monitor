@@ -113,9 +113,12 @@ impl ConfigCoordinator {
         mut config: Config,
     ) -> (CommitStatus, Option<Config>, Option<String>) {
         if expected_generation != self.generation || expected_hash != self.committed_hash {
+            // Abandon the uncommitted preview: otherwise the widget keeps rendering values
+            // that were never saved and hot reload stays paused indefinitely.
+            let restored = self.revert_preview();
             return (
                 CommitStatus::Conflict,
-                None,
+                restored,
                 Some(format!(
                     "stale revision: expected gen={} hash={:#x}, current gen={} hash={:#x}",
                     expected_generation, expected_hash, self.generation, self.committed_hash
@@ -127,9 +130,10 @@ impl ConfigCoordinator {
         if let Some(disk_hash) = self.watcher.current_disk_hash()
             && disk_hash != self.committed_hash
         {
+            let restored = self.revert_preview();
             return (
                 CommitStatus::Conflict,
-                None,
+                restored,
                 Some(format!(
                     "config.toml was modified externally on disk (disk hash={disk_hash:#x} != committed {:#x})",
                     self.committed_hash
@@ -148,7 +152,10 @@ impl ConfigCoordinator {
                 self.preview_active = false;
                 (CommitStatus::Ok, Some(config), None)
             }
-            Err(err) => (CommitStatus::Error, None, Some(err.to_string())),
+            Err(err) => {
+                let restored = self.revert_preview();
+                (CommitStatus::Error, restored, Some(err.to_string()))
+            }
         }
     }
 
@@ -409,11 +416,17 @@ mod tests {
             initial.surface.opacity
         );
 
-        // 2. Stale generation Commit -> Conflict, disk still untouched.
+        // 2. Stale generation Commit -> Conflict; the uncommitted preview is abandoned so
+        // the widget returns to the committed config and hot reload resumes.
         let (st, applied, err) = coord.commit_ipc(gen1 + 10, hash1, preview_cfg.clone());
         assert_eq!(st, CommitStatus::Conflict);
-        assert!(applied.is_none());
+        assert_eq!(applied.unwrap().surface.opacity, initial.surface.opacity);
         assert!(err.is_some());
+        assert!(!coord.is_preview_active());
+        assert_eq!(
+            Config::load_from_path(&path).unwrap().surface.opacity,
+            initial.surface.opacity
+        );
 
         // 3. Valid Commit -> Ok, writes atomically via ReplaceFileW + creates .bak, bumps generation.
         let (st, applied, err) = coord.commit_ipc(gen1, hash1, preview_cfg.clone());
@@ -436,14 +449,15 @@ mod tests {
         external.surface.opacity = 210;
         external.save_to_path(&path).unwrap();
 
-        let (st, _, _) = coord.commit_ipc(gen2, hash2, preview2);
+        let (st, applied, _) = coord.commit_ipc(gen2, hash2, preview2);
         assert_eq!(st, CommitStatus::Conflict);
-
-        // 5. Disconnect rollback restores committed_config and resumes hot reload (picking up external edit).
-        let rolled_back = coord.revert_preview().unwrap();
-        assert_eq!(rolled_back.surface.opacity, 160);
+        // The conflict itself abandons the preview, so the caller re-applies the committed
+        // config and hot reload is no longer paused.
+        assert_eq!(applied.unwrap().surface.opacity, 160);
         assert!(!coord.is_preview_active());
+        assert!(coord.revert_preview().is_none());
 
+        // 5. Hot reload resumed with the external edit preserved by the conflict.
         match coord.poll_hot_reload() {
             HotReloadOutcome::Apply(reloaded) => assert_eq!(reloaded.surface.opacity, 210),
             other => panic!("expected hot reload after resume, got {other:?}"),

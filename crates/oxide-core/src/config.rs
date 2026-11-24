@@ -845,6 +845,15 @@ impl LayoutConfig {
                 width_px = (width_dip * effective_dpi / 96.0).ceil().max(1.0);
                 height_px = (height_dip * effective_dpi / 96.0).ceil().max(1.0);
             }
+            // The 48-DPI floor above can keep the requested size larger than the taskbar
+            // (e.g. height = 200 DIP at 200 % on a 48 px taskbar). Never let a fitted widget
+            // overflow the band it is fitted into.
+            if let Some(max_h) = max_height_px.filter(|v| *v > 0) {
+                height_px = height_px.min(max_h as f32);
+            }
+            if let Some(max_w) = max_width_px.filter(|v| *v > 0) {
+                width_px = width_px.min(max_w as f32);
+            }
         }
 
         WidgetRenderSize {
@@ -1807,8 +1816,17 @@ impl Config {
         if path.exists() {
             let bak = path.with_extension("toml.bak");
             if !replace_file_atomic(path, &tmp, &bak) {
-                let _ = fs::copy(path, &bak);
-                let _ = fs::remove_file(path);
+                // Best-effort backup; a failed copy must not lose the live file.
+                if let Err(err) = fs::copy(path, &bak) {
+                    tracing::warn!(
+                        path = %bak.display(),
+                        %err,
+                        "failed to refresh the config backup; continuing with the save"
+                    );
+                }
+                // `fs::rename` maps to MoveFileExW(MOVEFILE_REPLACE_EXISTING), so the live
+                // file is replaced atomically. Never remove it first: a crash in between
+                // would leave no config at all.
                 fs::rename(&tmp, path).map_err(|source| ConfigError::Write {
                     path: path.to_path_buf(),
                     source,
@@ -2056,6 +2074,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn fit_never_lets_a_tall_layout_overflow_the_taskbar() {
+        // 200 DIP at 200 % is 400 px natural height on a 48 px taskbar. The 48 DPI floor
+        // used to stop the shrink at 100 px, so the widget painted over the app above.
+        let mut cfg = Config::default();
+        cfg.layout.size_mode = Some(SizeMode::ExactPhysical);
+        cfg.layout.height = 200;
+        cfg.layout.scale_pct = 200;
+
+        let size = cfg
+            .layout
+            .render_size(294.0, 200.0, 96, false, Some(1920), Some(48));
+
+        assert!(
+            size.height_px <= 48,
+            "fitted height {} overflows a 48 px taskbar",
+            size.height_px
+        );
+        assert!(size.width_px <= 1920);
     }
 
     #[test]

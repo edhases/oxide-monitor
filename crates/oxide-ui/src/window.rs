@@ -37,7 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_NCDESTROY, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -252,6 +252,18 @@ fn decide_visibility(want: bool, current: bool, settle_armed: bool) -> Visibilit
     }
 }
 
+/// Index of the preset one wheel notch away from `current`.
+///
+/// A positive wheel delta (`WM_MOUSEWHEEL` high word) is wheel-up and steps backwards so
+/// the user can undo an overshoot; zero is filtered out by the caller.
+fn step_preset_index(len: usize, current: usize, wheel_delta: i16) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let step: isize = if wheel_delta > 0 { -1 } else { 1 };
+    (current as isize + step).rem_euclid(len as isize) as usize
+}
+
 pub fn run(
     config: Config,
     snapshot: Arc<Mutex<Snapshot>>,
@@ -381,6 +393,7 @@ pub fn run(
         tracking_mouse: false,
         mouse_inside_overlay: false,
         drag: None,
+        suppress_next_button_up: false,
         pending_preview: None,
         preview_timer_armed: false,
         visibility_settle_armed: false,
@@ -394,6 +407,10 @@ pub fn run(
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut *state as *mut UiState as isize);
     }
+
+    // `taskbar.click_through` means exactly that: clicks (and hover) must reach the
+    // taskbar behind the widget instead of being swallowed by the overlay.
+    apply_click_through(hwnd, state.config.taskbar.click_through);
 
     match tray::add(hwnd, &state.localizer) {
         Ok(()) => {
@@ -491,6 +508,9 @@ struct UiState {
     tracking_mouse: bool,
     mouse_inside_overlay: bool,
     drag: Option<DragSession>,
+    /// Set by `WM_LBUTTONDBLCLK` so the trailing `WM_LBUTTONUP` does not also run the
+    /// single-click action (a double click arrives as DOWN, UP, DBLCLK, UP).
+    suppress_next_button_up: bool,
     /// Latest IPC preview waiting for the coalescing timer; `None` when idle.
     pending_preview: Option<Config>,
     preview_timer_armed: bool,
@@ -775,9 +795,20 @@ impl UiState {
             .language
             .eq_ignore_ascii_case(&new_config.general.language);
         let opacity_changed = self.config.surface.opacity != new_config.surface.opacity;
+        let click_through_changed =
+            self.config.taskbar.click_through != new_config.taskbar.click_through;
+        // `shown` is the live runtime state (tray Hide/Show). Only follow the persisted
+        // `taskbar.show` when it actually changes: clobbering it on every apply made a
+        // widget hidden from the tray reappear on any Settings preview/hot reload/preset.
+        let show_changed = self.config.taskbar.show != new_config.taskbar.show;
 
         self.config = new_config;
-        self.shown = self.config.taskbar.show;
+        if show_changed {
+            self.shown = self.config.taskbar.show;
+        }
+        if click_through_changed {
+            apply_click_through(hwnd, self.config.taskbar.click_through);
+        }
         // Settings Apply/hot reload land here after the preview flag is cleared; preview
         // applies skip side effects (Task Scheduler task, live provider config).
         self.maybe_reconcile_autostart();
@@ -847,12 +878,11 @@ impl UiState {
             tray::update_tooltip(hwnd, self.manual_game_mode, &self.localizer);
         }
 
-        let want = self.should_be_visible();
-        if want != self.visible {
-            self.set_visible(hwnd, want);
-            return;
-        }
-        if !self.visible || !scope.visual {
+        // Route through the settle gate: a config apply must not flip the widget on a
+        // transient fullscreen sample, and it must not leave a stale one-shot armed.
+        let was_visible = self.visible;
+        self.apply_visibility(hwnd, false);
+        if was_visible != self.visible || !self.visible || !scope.visual {
             return;
         }
 
@@ -1082,7 +1112,12 @@ impl UiState {
 
     fn open_flyout(&mut self, hwnd: HWND, pinned: bool) {
         if !self.visible {
-            return;
+            // Tray → "Open details" while the widget is hidden must not be a silent no-op:
+            // reveal the overlay first (Game Mode / auto-hide may still refuse).
+            self.show(hwnd);
+            if !self.visible {
+                return;
+            }
         }
         unsafe {
             let _ = KillTimer(Some(hwnd), TIMER_FLYOUT_GRACE_ID);
@@ -1104,16 +1139,18 @@ impl UiState {
         );
     }
 
-    fn cycle_preset(&mut self, hwnd: HWND) {
+    /// Step through `interactions.cycle_presets`; a positive `wheel_delta` (wheel up) goes
+    /// back one preset, so an overshoot can be undone instead of cycling forever forward.
+    fn cycle_preset(&mut self, hwnd: HWND, wheel_delta: i16) {
         let list = &self.config.interactions.cycle_presets;
-        if list.is_empty() {
+        if list.is_empty() || wheel_delta == 0 {
             return;
         }
         let cur_idx = list
             .iter()
             .position(|id| id == &self.config.general.active_preset)
             .unwrap_or(list.len() - 1);
-        let next_id = list[(cur_idx + 1) % list.len()].clone();
+        let next_id = list[step_preset_index(list.len(), cur_idx, wheel_delta)].clone();
         self.apply_preset_by_id(hwnd, &next_id);
     }
 
@@ -1246,7 +1283,7 @@ impl UiState {
             ActionEffect::Handled => {}
             ActionEffect::ToggleFlyout => self.toggle_flyout(hwnd, true),
             ActionEffect::ToggleGameMode => self.toggle_manual_game_mode(hwnd),
-            ActionEffect::CyclePreset => self.cycle_preset(hwnd),
+            ActionEffect::CyclePreset => self.cycle_preset(hwnd, -1),
             ActionEffect::OpenSettings => self.open_settings(hwnd),
         }
     }
@@ -1272,6 +1309,12 @@ impl UiState {
     }
 
     fn on_taskbar_moved(&mut self, hwnd: HWND) {
+        // A drag is anchored to the geometry it started from: an auto-hide taskbar slides
+        // out under the pointer, and refreshing mid-drag would commit drop offsets against
+        // the hidden (off-screen) rect.
+        if self.drag.is_some() {
+            return;
+        }
         self.refresh_geometry();
         self.apply_visibility(hwnd, false);
         if self.visible {
@@ -1336,7 +1379,7 @@ impl UiState {
         // Periodically refresh fullscreen/geometry state as a safety net alongside WinEventHooks.
         self.auto_game_hidden = should_auto_hide_for_game_or_fullscreen(&self.config, &self.geom);
         self.publish_game_mode();
-        if self.ticks.is_multiple_of(2) {
+        if self.ticks.is_multiple_of(2) && self.drag.is_none() {
             self.refresh_geometry();
         }
 
@@ -1384,6 +1427,7 @@ impl UiState {
             && !self.flyout.is_pinned()
             && !self.mouse_inside_overlay
             && !self.flyout.is_cursor_inside()
+            && !self.flyout.cursor_between(self.overlay_rect())
         {
             self.flyout.hide();
         }
@@ -1638,6 +1682,23 @@ fn configure_gdi_layered(hwnd: HWND, opacity: u8) {
     }
 }
 
+/// Add/remove `WS_EX_TRANSPARENT` so `taskbar.click_through` actually passes clicks and
+/// hover through to the taskbar (the window is otherwise still hit-testable).
+fn apply_click_through(hwnd: HWND, enabled: bool) {
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let next = ex_style_with_click_through(ex, enabled);
+        if next != ex {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+        }
+    }
+}
+
+fn ex_style_with_click_through(ex: isize, enabled: bool) -> isize {
+    let flag = WS_EX_TRANSPARENT.0 as isize;
+    if enabled { ex | flag } else { ex & !flag }
+}
+
 unsafe extern "system" fn wndproc(
     hwnd: HWND,
     message: u32,
@@ -1769,11 +1830,18 @@ unsafe extern "system" fn wndproc(
         }
         WM_LBUTTONDOWN => {
             let state = unsafe { &mut *ptr };
+            // A real press always starts a new click; drop any stale double-click guard.
+            state.suppress_next_button_up = false;
             state.on_lbutton_down(hwnd);
             LRESULT(0)
         }
         WM_LBUTTONUP => {
             let state = unsafe { &mut *ptr };
+            if state.suppress_next_button_up {
+                // This UP belongs to a double click whose action already ran.
+                state.suppress_next_button_up = false;
+                return LRESULT(0);
+            }
             let was_drag = state.finish_drag(hwnd, true);
             if !was_drag {
                 let action = state.config.interactions.left_click.clone();
@@ -1790,6 +1858,9 @@ unsafe extern "system" fn wndproc(
         }
         WM_LBUTTONDBLCLK => {
             let state = unsafe { &mut *ptr };
+            // The sequence is DOWN, UP, DBLCLK, UP: the single-click action already ran on
+            // the first UP, and the trailing UP must not run it a second time.
+            state.suppress_next_button_up = true;
             state.hide_flyout(hwnd);
             let action = state.config.interactions.double_click.clone();
             let snap = clone_snapshot(&state.snapshot);
@@ -1808,7 +1879,9 @@ unsafe extern "system" fn wndproc(
         WM_MOUSEWHEEL => {
             let state = unsafe { &mut *ptr };
             if state.config.interactions.wheel_action == WheelAction::CyclePreset {
-                state.cycle_preset(hwnd);
+                // The signed delta lives in the high word: wheel up must step backwards.
+                let delta = ((wparam.0 >> 16) & 0xffff) as u16 as i16;
+                state.cycle_preset(hwnd, delta);
             }
             LRESULT(0)
         }
@@ -2073,6 +2146,25 @@ mod tests {
             decide_visibility(true, true, true),
             VisibilityDecision::Settled
         );
+    }
+
+    #[test]
+    fn wheel_direction_steps_presets_both_ways() {
+        // Wheel down (negative delta) advances, wheel up goes back, and both wrap.
+        assert_eq!(step_preset_index(3, 0, -120), 1);
+        assert_eq!(step_preset_index(3, 0, 120), 2);
+        assert_eq!(step_preset_index(3, 2, -120), 0);
+        assert_eq!(step_preset_index(3, 2, 120), 1);
+        // An empty list can never panic.
+        assert_eq!(step_preset_index(0, 0, -120), 0);
+    }
+
+    #[test]
+    fn click_through_toggles_ws_ex_transparent() {
+        let base = 0isize;
+        let with = ex_style_with_click_through(base, true);
+        assert_ne!(with & WS_EX_TRANSPARENT.0 as isize, 0);
+        assert_eq!(ex_style_with_click_through(with, false), base);
     }
 
     #[test]

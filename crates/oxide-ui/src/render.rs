@@ -138,9 +138,17 @@ impl Renderer {
                 "CreateCompatibleBitmap returned an invalid bitmap".into(),
             ));
         }
+        let previous = unsafe { SelectObject(self.mem_dc, HGDIOBJ(bitmap.0)) };
+        // GDI reports both NULL and HGDI_ERROR (-1) as failure. Never delete the old bitmap
+        // while it is still selected: DeleteObject fails with ERROR_BUSY and leaks it.
+        if previous.is_invalid() || previous.0 as isize == -1 {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(bitmap.0));
+            }
+            return Err(UiError::Win32("SelectObject(new bitmap) failed".into()));
+        }
         unsafe {
-            SelectObject(self.mem_dc, HGDIOBJ(bitmap.0));
-            let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
+            let _ = DeleteObject(HGDIOBJ(previous.0));
         }
         self.bitmap = bitmap;
         self.width = width;

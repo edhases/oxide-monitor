@@ -101,6 +101,21 @@ impl FlyoutHost {
         false
     }
 
+    /// True when the cursor is inside the card or in the gap between card and widget.
+    ///
+    /// The overlay and the card are separate topmost windows, so the corridor between them
+    /// belongs to neither; without this a slow traversal reads as leaving and closes the card.
+    pub fn cursor_between(&self, overlay_rect: RectI) -> bool {
+        if !self.visible {
+            return false;
+        }
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_err() {
+            return false;
+        }
+        crate::geometry::cursor_keeps_flyout(overlay_rect, self.last_rect, (pt.x, pt.y))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,

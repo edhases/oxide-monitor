@@ -71,6 +71,15 @@ Do not hard-code English menu/balloon strings; use `Localizer::text`.
   applied, so a taskbar click or auto-hide animation cannot make the widget blink.
 - The widget lives inside the taskbar band while `Shell_TrayWnd` is topmost too: the
   topmost z-order is re-asserted on foreground/taskbar events (not only on the 1 s tick).
+- Tray Hide/Show is live runtime state; a config apply/hot reload only follows
+  `taskbar.show` when that field actually changes, so hiding survives unrelated edits.
+- `taskbar.click_through` maps to `WS_EX_TRANSPARENT`; an interactive transparent surface
+  keeps a full-square alpha-1 hit target, so the rounded corners still receive clicks.
+- The mouse wheel steps `interactions.cycle_presets` in both directions (wheel up goes
+  back), and a double click runs its own action once (the trailing `WM_LBUTTONUP` is
+  swallowed).
+- Widget placement is clamped to the monitor for every anchor, so the off-screen rect of a
+  hidden auto-hide taskbar can never park the widget outside the screen.
 - Tray left-click shows (does not toggle); menu has Show/Hide, Flyout, localized Runtime Presets
   submenu (5 built-in presets, immediate apply + persist), Game Mode, Lock position, Task Manager,
   Settings (`oxide-settings.exe` if present next to the exe, else Notepad fallback), Open config,

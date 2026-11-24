@@ -439,10 +439,26 @@ impl WidgetRenderer {
         };
 
         if let Some(fill) = bg {
+            // A transparent surface is invisible, so its alpha-1 hit target must cover the
+            // whole widget box: a rounded/inset plate would leave the corners and the border
+            // ring click-through, where clicks land on the taskbar instead.
+            let hit = if matches!(surface.background_mode, BackgroundMode::Transparent) {
+                D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: 0.0,
+                        top: 0.0,
+                        right: layout.width_dip,
+                        bottom: layout.height_dip,
+                    },
+                    radiusX: 0.0,
+                    radiusY: 0.0,
+                }
+            } else {
+                rounded
+            };
             unsafe {
                 self.brush.SetColor(&d2d_color(fill));
-                self.render_target
-                    .FillRoundedRectangle(&rounded, &self.brush);
+                self.render_target.FillRoundedRectangle(&hit, &self.brush);
             }
         }
 

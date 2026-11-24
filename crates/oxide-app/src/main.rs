@@ -272,6 +272,26 @@ fn load_config() -> Config {
             config
         }
         Err(err) => {
+            // A crash during an interrupted save can leave only the `.bak` snapshot; recover
+            // it instead of silently starting from factory defaults.
+            let bak = path.with_extension("toml.bak");
+            if !path.exists() && bak.exists() {
+                match Config::load_from_path(&bak) {
+                    Ok(config) => {
+                        tracing::warn!(
+                            path = %path.display(),
+                            backup = %bak.display(),
+                            "config.toml is missing; recovered from the backup snapshot"
+                        );
+                        return config;
+                    }
+                    Err(bak_err) => tracing::error!(
+                        backup = %bak.display(),
+                        %bak_err,
+                        "backup config is unreadable too"
+                    ),
+                }
+            }
             tracing::error!(
                 path = %path.display(),
                 %err,

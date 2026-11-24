@@ -113,7 +113,10 @@ impl PerCoreSampler {
                 self.last_pct.push(pct);
             }
         } else {
-            self.last_pct.resize(count, 0.0);
+            // First sample after open/reset: no delta exists yet. Returning zeros here would
+            // paint "every core idle" for a full second; an empty slice skips the strip
+            // until the next tick has real data.
+            self.last_pct.clear();
         }
 
         self.prev = current;
@@ -133,14 +136,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn per_core_sampler_polls_and_clears_cleanly() {
+    fn per_core_sampler_primes_before_reporting_and_clears_cleanly() {
         let mut sampler = PerCoreSampler::new();
-        let first = sampler.poll().to_vec();
-        assert!(!first.is_empty(), "expected at least 1 logical core");
+        // The first poll only records a baseline: zeros would paint "all cores idle".
+        assert!(
+            sampler.poll().is_empty(),
+            "the priming poll must not report fake zeros"
+        );
         let second = sampler.poll();
-        assert_eq!(second.len(), first.len());
+        assert!(!second.is_empty(), "expected at least 1 logical core");
         assert!(second.iter().all(|v| (0.0..=100.0).contains(v)));
         sampler.clear();
         assert!(sampler.last_values().is_empty());
+        assert!(sampler.poll().is_empty());
     }
 }

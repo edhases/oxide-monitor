@@ -213,6 +213,10 @@ fn scale(value: f64, base: f64) -> (f64, &'static str) {
 }
 
 pub fn format_percent_parts(pct: f32, hide_percent: bool) -> FormattedParts {
+    // A provider can hand us NaN/inf; `clamp` propagates NaN and would print "NaN%".
+    if !pct.is_finite() {
+        return FormattedParts::new("—", "");
+    }
     let pct = pct.clamp(0.0, 100.0);
     let num = format!("{pct:.0}");
     if hide_percent {
@@ -357,6 +361,14 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(format_speed(1_048_576.0, &opts), "1.0 MB/s");
+    }
+
+    #[test]
+    fn percent_rejects_non_finite_samples() {
+        // A broken provider sample must not print "NaN%" in the taskbar.
+        assert_eq!(format_percent(f32::NAN, false), "—");
+        assert_eq!(format_percent(f32::INFINITY, true), "—");
+        assert_eq!(format_percent(55.4, false), "55%");
     }
 
     #[test]

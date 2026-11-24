@@ -81,6 +81,40 @@ impl RectI {
             bottom,
         }
     }
+
+    /// Bounding box of both rects; used to treat the widget↔flyout gap as one target.
+    pub const fn union(self, other: Self) -> Self {
+        let left = if self.left < other.left {
+            self.left
+        } else {
+            other.left
+        };
+        let top = if self.top < other.top {
+            self.top
+        } else {
+            other.top
+        };
+        let right = if self.right > other.right {
+            self.right
+        } else {
+            other.right
+        };
+        let bottom = if self.bottom > other.bottom {
+            self.bottom
+        } else {
+            other.bottom
+        };
+        Self {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    pub const fn contains(self, x: i32, y: i32) -> bool {
+        x >= self.left && x < self.right && y >= self.top && y < self.bottom
+    }
 }
 
 impl From<RECT> for RectI {
@@ -205,8 +239,7 @@ pub fn compute_overlay_position(
             TaskbarAnchor::TaskbarRight => (center_x, tb.bottom - height_px - margin * 2),
             TaskbarAnchor::FreeDrag => (tb.left, tb.top),
         };
-        return clamp_if_free_drag(
-            config.taskbar.anchor,
+        return clamp_to_monitor(
             base_x + x_off,
             base_y + y_off,
             width_px,
@@ -235,8 +268,7 @@ pub fn compute_overlay_position(
         TaskbarAnchor::FreeDrag => (tb.left, tb.top),
     };
 
-    clamp_if_free_drag(
-        config.taskbar.anchor,
+    clamp_to_monitor(
         base_x + x_off,
         base_y + y_off,
         width_px,
@@ -245,20 +277,30 @@ pub fn compute_overlay_position(
     )
 }
 
-fn clamp_if_free_drag(
-    anchor: TaskbarAnchor,
-    x: i32,
-    y: i32,
-    width_px: i32,
-    height_px: i32,
-    monitor: RectI,
-) -> (i32, i32) {
-    if anchor != TaskbarAnchor::FreeDrag || !monitor.is_valid() {
+/// Keep the widget inside the monitor, whatever the anchor.
+///
+/// An auto-hidden taskbar reports an off-screen rect, so anchoring to it can place the
+/// widget completely outside the visible area (the `keep_visible` auto-hide policy does
+/// not hide it). A user offset that would leave the screen is clamped for the same reason.
+fn clamp_to_monitor(x: i32, y: i32, width_px: i32, height_px: i32, monitor: RectI) -> (i32, i32) {
+    if !monitor.is_valid() {
         return (x, y);
     }
     let max_x = (monitor.right - width_px).max(monitor.left);
     let max_y = (monitor.bottom - height_px).max(monitor.top);
     (x.clamp(monitor.left, max_x), y.clamp(monitor.top, max_y))
+}
+
+/// True when `pt` is inside the widget, the flyout, or the gap between them.
+///
+/// The two windows are separate topmost HWNDs with a small gap; without treating that
+/// corridor as "inside", a slow traversal from the widget into an unpinned card reads as
+/// leaving it and the grace timer closes the card.
+pub fn cursor_keeps_flyout(overlay: RectI, flyout: RectI, pt: (i32, i32)) -> bool {
+    if overlay.is_valid() && flyout.is_valid() {
+        return overlay.union(flyout).contains(pt.0, pt.1);
+    }
+    overlay.contains(pt.0, pt.1) || flyout.contains(pt.0, pt.1)
 }
 
 /// Apply magnetic snapping while the user drags the widget (`Alt + Drag` or unlocked drag).
@@ -652,6 +694,38 @@ mod tests {
         // Far from snap targets stays unchanged
         let free = snap_drag_position(800, 1042, 300, 36, &geom, &cfg);
         assert_eq!(free, (800, 1038));
+    }
+
+    #[test]
+    fn autohidden_taskbar_never_parks_the_widget_off_screen() {
+        // The `keep_visible` policy keeps the widget on screen while the taskbar is slid
+        // away, but the taskbar rect then lives below the monitor.
+        let mut geom = bottom_win11_geom();
+        geom.is_autohide = true;
+        geom.taskbar_rect = RectI::new(0, 1078, 1920, 1126);
+        geom.work_rect = RectI::new(0, 0, 1920, 1080);
+        geom.tray_rect = None;
+        let cfg = Config::default();
+        let (w, h) = (294, 35);
+
+        let (x, y) = compute_overlay_position(&cfg, &geom, w, h);
+
+        assert!(x >= geom.monitor_rect.left, "x={x}");
+        assert!(x + w <= geom.monitor_rect.right, "x+w={}", x + w);
+        assert!(y >= geom.monitor_rect.top, "y={y}");
+        assert!(y + h <= geom.monitor_rect.bottom, "y+h={}", y + h);
+    }
+
+    #[test]
+    fn flyout_grace_keeps_the_cursor_path_between_widget_and_card() {
+        let overlay = RectI::new(1275, 1036, 1569, 1071);
+        let flyout = RectI::new(1232, 600, 1612, 1020);
+        // Inside the widget, inside the card, and in the corridor between them.
+        assert!(cursor_keeps_flyout(overlay, flyout, (1400, 1050)));
+        assert!(cursor_keeps_flyout(overlay, flyout, (1400, 800)));
+        assert!(cursor_keeps_flyout(overlay, flyout, (1400, 1030)));
+        // Far away from both.
+        assert!(!cursor_keeps_flyout(overlay, flyout, (100, 100)));
     }
 
     #[test]
