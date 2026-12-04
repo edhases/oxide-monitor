@@ -1716,7 +1716,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "oxide-core",
  "oxide-pawnio-host",
@@ -1733,7 +1733,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-autostart"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "oxide-core",
  "thiserror 2.0.21",
@@ -1743,7 +1743,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fluent-bundle",
  "serde",
@@ -1756,7 +1756,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-gpu"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "oxide-core",
  "tracing",
@@ -1765,7 +1765,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-ipc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "oxide-core",
  "serde",
@@ -1777,7 +1777,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-pawnio-host"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "oxide-core",
  "oxide-ipc",
@@ -1787,7 +1787,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-providers"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "oxide-core",
  "serde",
@@ -1801,7 +1801,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-render"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "oxide-core",
  "thiserror 2.0.21",
@@ -1812,7 +1812,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-sensors"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "oxide-core",
  "oxide-gpu",
@@ -1823,7 +1823,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-settings"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "egui",
@@ -1841,7 +1841,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-ui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "oxide-autostart",
  "oxide-core",

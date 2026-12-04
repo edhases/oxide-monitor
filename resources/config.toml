@@ -7,7 +7,7 @@
 # All external sensor providers are disabled here, so CPU temperature is shown
 # as an em dash unless a provider is enabled below.
 
-version = 1
+version = 2
 
 [general]
 language = "uk"
@@ -48,7 +48,6 @@ hwinfo = false
 lhm_http = false
 lhm_auto_update = false
 pawnio = false
-helper = false
 lhm_url = "http://127.0.0.1:8085/metrics"
 
 # Eight items in two rows: up/down, CPU %, MEM %, GPU %,

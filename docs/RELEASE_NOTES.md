@@ -1,4 +1,4 @@
-# Oxide Monitor 0.1.0
+# Oxide Monitor 0.2.0
 
 Lightweight, driver-free taskbar system monitor for Windows 10/11, written in Rust.
 
@@ -19,18 +19,36 @@ Lightweight, driver-free taskbar system monitor for Windows 10/11, written in Ru
 - Optional PawnIO CPU-temperature helper (opt-in, explicit UAC, CPU Tctl/Tdie only,
   AMD family 17h–1Ah). PawnIO is installed/updated manually from pawnio.eu.
 
+### Performance and robustness in 0.2.0
+
+- External HWiNFO/LHM reads moved to an isolated `oxide-external` thread. A hung LHM
+  request can no longer delay the 1 Hz sensor tick or the widget snapshot.
+- DXGI adapter enumeration cached for 5 s; one disk collection per tick (the previous
+  double poll and its clone cache were removed).
+- Idle scheduler wake-ups reduced from ~16/s to ~3–4/s: event-driven PawnIO manager,
+  a single parked sensor deadline, and a 5 s update-thread wait.
+- First official-version check delayed by 15 s; the update thread is joined on exit.
+- Coalescable UI timer; expensive fullscreen/geometry checks every second tick, z-order
+  safety re-raise every 5 s.
+- The sensor thread checks `config.toml` metadata before reading and hashing it.
+- 390 tests, x64 build, ARM64 compile check and the dependency-isolation audit pass.
+
+Measured on the development machine with providers disabled: ≈0.3–0.7 % of one core,
+≈48 MB working set, ≈30 MB private, 10 threads, ≈3–4 wake-ups/s.
+
 ### Install
 
-1. Download `OxideMonitor-0.1.0-Setup.exe` from the release assets.
+1. Download `OxideMonitor-0.2.0-Setup.exe` from the release assets.
 2. Run it. The installer is per-user, installs to `%LOCALAPPDATA%\OxideMonitor`, and does
    not require administrator rights.
 3. Launch **Oxide Monitor** from the Start Menu or the installer.
 
-Portable alternative: `oxide-monitor-0.1.0-win-x64.zip`. Extract it and run
+Portable alternative: `oxide-monitor-0.2.0-win-x64.zip`. Extract it and run
 `oxide-monitor.exe`; keep `oxide-settings.exe` and `oxide-pawnio-host.exe` beside it.
 
-Uninstall from **Settings → Apps → Oxide Monitor** or the Start Menu uninstall shortcut.
-User configuration in `%APPDATA%\OxideMonitor` is intentionally left in place.
+Upgrading over 0.1.x keeps `%APPDATA%\OxideMonitor` and reconciles the autostart task on
+the next launch. Uninstall from **Settings → Apps → Oxide Monitor** or the Start Menu
+uninstall shortcut.
 
 ### Security and support
 
@@ -55,6 +73,8 @@ User configuration in `%APPDATA%\OxideMonitor` is intentionally left in place.
   published SHA-256. PawnIO update is check-only (manual installer).
 - The PawnIO helper is unsigned and UAC shows “Unknown publisher” until the project
   obtains a code-signing certificate.
+- The in-tree `ARCHITECTURE.md` is a design/decision document; the implemented shape is
+  described in `README.md`.
 
 ### License
 
@@ -74,23 +94,40 @@ not redistributed.
   Українська (типова), англійська та російська.
 - Автозапуск через Task Scheduler: per-user, при вході, затримка 15 с, limited
   privileges — без admin/UAC. Статус у налаштуваннях.
-- HWiNFO shared memory і loopback LibreHardwareMonitor зі станом здоров’я та перевіркою
+- HWiNFO shared memory і loopback LibreHardwareMonitor зі станом здоров'я та перевіркою
   офіційних версій. LHM може підготувати перевірену portable-копію оновлення.
 - Опційний PawnIO-хелпер для CPU (явний opt-in, UAC, лише Tctl/Tdie, AMD 17h–1Ah).
   PawnIO встановлюється/оновлюється вручну з pawnio.eu.
 
+### Продуктивність і стабільність у 0.2.0
+
+- Читання HWiNFO/LHM винесено в ізольований потік `oxide-external`. Завислий LHM-запит
+  більше не затримує 1 Hz-тік сенсорів і знімок віджета.
+- DXGI-енумерація кешується на 5 с; один збір дисків за тік (подвійний poll і його кеш
+  прибрано).
+- Пробуджень у спокої ~3–4/с замість ~16/с: event-driven PawnIO, один парк сенсорів і
+  5-секундне очікування update-треда.
+- Перша перевірка офіційних версій відкладена на 15 с; update-тред джойниться при виході.
+- Coalescable UI-таймер; дорогі fullscreen/geometry-перевірки раз на два тіки, z-order
+  safety re-raise раз на 5 с.
+- Сенсорний потік спершу перевіряє metadata `config.toml`, перш ніж читати й хешувати.
+- 390 тестів, x64-збірка, ARM64 compile check і dependency-isolation аудит проходять.
+
+Виміряно на машині розробки з вимкненими провайдерами: ≈0.3–0.7 % одного ядра, ≈48 МБ
+working set, ≈30 МБ private, 10 потоків, ≈3–4 пробудження/с.
+
 ### Встановлення
 
-1. Завантаж `OxideMonitor-0.1.0-Setup.exe` з assets релізу.
+1. Завантаж `OxideMonitor-0.2.0-Setup.exe` з assets релізу.
 2. Запусти. Інсталятор per-user, ставить у `%LOCALAPPDATA%\OxideMonitor`, без прав
    адміністратора.
-3. Запусти **Oxide Monitor** з Start Menu або відразу після встановлення.
+3. Запусти **Oxide Monitor** зі Start Menu або відразу після встановлення.
 
-Портативний варіант: `oxide-monitor-0.1.0-win-x64.zip`; розпакуй і запусти
+Портативний варіант: `oxide-monitor-0.2.0-win-x64.zip`; розпакуй і запусти
 `oxide-monitor.exe`, тримаючи поруч `oxide-settings.exe` і `oxide-pawnio-host.exe`.
 
-Видалення: **Settings → Apps → Oxide Monitor** або ярлик Uninstall. Конфігурація в
-`%APPDATA%\OxideMonitor` навмисно не видаляється.
+Оновлення поверх 0.1.x зберігає `%APPDATA%\OxideMonitor` і переприв'язує автозапуск при
+наступному старті. Видалення: **Settings → Apps → Oxide Monitor** або ярлик Uninstall.
 
 ### Безпека
 
@@ -106,11 +143,12 @@ not redistributed.
 ### Відомі обмеження
 
 - ARM64 перевірено компіляцією, не на фізичному ARM64-залізі.
-- PawnIO Phase 1 — лише CPU Tctl/Tdie; motherboard/SuperIO і SATA через PawnIO не
-  входять. SATA/mainboard — через зовнішній провайдер.
-- Офіційний LHM.exe не підписаний; автооновлення покладається на SHA-256. PawnIO —
-  тільки перевірка версії, оновлення вручну.
+- PawnIO Phase 1 — лише CPU Tctl/Tdie; motherboard/SuperIO і SATA через PawnIO не входять.
+  SATA/mainboard — через зовнішній провайдер.
+- Офіційний LHM.exe не підписаний; автооновлення покладається на SHA-256. PawnIO — лише
+  перевірка версії, оновлення вручну.
 - PawnIO-хелпер unsigned, UAC показує «Unknown publisher», доки не буде сертифіката.
+- `ARCHITECTURE.md` — це design/decision-документ; реалізований стан описано в `README.md`.
 
 ### Ліцензія
 
