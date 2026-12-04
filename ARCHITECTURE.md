@@ -1,6 +1,9 @@
 # Oxide Monitor — архітектура безпечного аналога TrafficMonitor
 
-**Статус:** draft для узгодження  
+**Статус:** design/decision-документ (історичний). Реалізований стан і поточна
+архітектура описані в [`README.md`](README.md); частина ранніх пропозицій (наприклад,
+окремі крейти провайдерів і `SensorProvider` у `oxide-sensors`) була замінена
+реалізацією в `oxide-providers`.
 **Дата:** 17.11.2026  
 **Платформа:** Windows 10 22H2+ / Windows 11 23H2–26H2, x64 (arm64 — пізніше)  
 **Мова:** Rust (edition 2024), MSVC toolchain  

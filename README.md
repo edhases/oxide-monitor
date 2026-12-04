@@ -14,7 +14,7 @@ enabled PawnIO CPU-temperature helper.
 ## Contents
 
 - [Features](#features)
-- [What's new in 0.2.0](#whats-new-in-020)
+- [What's new in 0.3.0](#whats-new-in-030)
 - [Requirements](#requirements)
 - [Install](#install)
 - [Quick start](#quick-start)
@@ -59,28 +59,34 @@ enabled PawnIO CPU-temperature helper.
 - **x64 release build** and `cargo check --target aarch64-pc-windows-msvc` are part of the
   gate (no x86 assembly).
 
-## What's new in 0.2.0
+## What's new in 0.3.0
 
-0.2.0 is a performance and robustness release. It keeps the 0.1.0 feature set and makes
-the background work predictable:
+0.3.0 is the architecture and maintainability release. It keeps the 0.2.0 performance work
+and makes the codebase easier to extend:
 
-- **External providers run in their own thread.** A slow or hung LibreHardwareMonitor HTTP
-  request (up to ~620 ms) no longer delays the 1 Hz sensor tick or the snapshot that the
-  widget renders. The sensor thread copies the last published result instead.
-- **DXGI adapter enumeration is cached for 5 seconds.** The sampler no longer creates a
-  DXGI factory and decodes every adapter name on each tick.
-- **One disk collection per tick.** The previous `poll_all()` + `poll()` pair collected the
-  disk list twice and cloned it through a short-lived cache; the cache is gone.
-- **Idle wake-ups reduced from ~16/s to ~3–4/s**: the PawnIO manager no longer polls at
-  10 Hz when disabled, the sensor wait is a single parked deadline, and the update thread
-  parks for 5 s instead of waking every second.
-- **Startup network work is delayed by 15 s** and the update thread is joined on exit.
-- **The UI timer is coalescable** and the expensive fullscreen/geometry checks run every
-  second tick as a safety net behind the WinEvent hooks; the z-order safety re-raise runs
-  every 5 s.
-- **The sensor thread watches `config.toml` by metadata first**, avoiding a full file read
-  and FNV hash every second.
-- **Full test suite** (390 tests) and ARM64 compile check remain green.
+- **`SensorProvider` trait and registry.** HWiNFO and LHM are now implementations of a
+  small trait (`id`, `enabled`, `poll`, `status`, `reconfigure`, optional `status_due`).
+  Adding a backend no longer edits the polling loop, and `ExternalSensors::register`
+  exposes the extension point. The registry is single-threaded by design because it owns
+  the HWiNFO mapped view.
+- **`config.rs` split.** The schema stays in `config.rs`; TOML load/save, v1→v2 migration,
+  atomic writes and path resolution moved to `config/persist.rs`; tests moved to
+  `config/tests.rs`.
+- **One set of clamp bounds.** `MIN/MAX_POLL_INTERVAL_MS` (250–10000) and
+  `MIN/MAX_GPU_POLL_MS` (250–60000) live in `oxide-core` and are used by the schema, the
+  samplers and the Settings GUI, so they can no longer drift.
+- **Forward-version guard.** A config newer than the supported schema is rejected instead
+  of being silently rewritten as v2 and losing nested fields.
+- **Single IPC protocol source.** Message enums live only in `oxide-ipc`; `oxide-core`
+  keeps the DTOs, framing and constants. The stale duplicate enums were removed.
+- **DisplayModel early-out.** The renderer skips formatting and allocating the display
+  model when the snapshot sequence, DPI and orientation are unchanged. Config/theme
+  changes still call `invalidate()`; preview frames pass `force = true`.
+- **392 tests**, x64 build and ARM64 compile check are green.
+
+The 0.2.0 runtime work remains: external providers on their own thread, cached DXGI
+enumeration, one disk collection per tick, ~3–4 idle wake-ups/s, coalescable UI timer,
+metadata-first config watch, and the delayed first version check.
 
 ## Requirements
 
@@ -177,9 +183,11 @@ administrator rights or driver from Oxide, are toggled live, and report health
   executable is not Authenticode-signed; the staged artifact is verified by hash and is
   not run automatically.
 
-In 0.2.0 the provider reader lives on a separate `oxide-external` thread: HWiNFO/LHM
-latency can no longer stretch the 1 Hz snapshot cadence. When a provider is unreachable,
-the widget keeps the last good values and the provider status explains why.
+External providers implement the `SensorProvider` trait; the built-in HWiNFO/LHM readers
+live on a separate `oxide-external` thread, so latency can no longer stretch the 1 Hz
+snapshot cadence. When a provider is unreachable, the widget keeps the last good values
+and the provider status explains why. A third backend can be added by implementing the
+trait and calling `ExternalSensors::register`.
 
 See [`docs/PROVIDERS.md`](docs/PROVIDERS.md).
 
@@ -306,20 +314,20 @@ cargo check --workspace --target aarch64-pc-windows-msvc
 `scripts/package.ps1` builds the portable ZIP; `scripts/build-release.ps1` builds the
 binaries, ZIP, installer and `SHA256SUMS`.
 
-The suite currently contains 390 tests (389 passed, 1 diagnostic test ignored by default).
+The suite currently contains 392 tests (391 passed, 1 diagnostic test ignored by default).
 Integration tests that need real hardware or network access are skipped unless the
 corresponding `OXIDE_*_IT` environment variable is set.
 
 ## Packaging and release
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1 -Version 0.2.0
+powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1 -Version 0.3.0
 ```
 
 Produces:
 
-- `dist\OxideMonitor-0.2.0-Setup.exe` — per-user Inno Setup installer (no admin)
-- `dist\oxide-monitor-0.2.0-win-x64.zip` — portable package
+- `dist\OxideMonitor-0.3.0-Setup.exe` — per-user Inno Setup installer (no admin)
+- `dist\oxide-monitor-0.3.0-win-x64.zip` — portable package
 - `dist\SHA256SUMS` — hashes for both assets
 
 The installer downloads Inno Setup 6.7.3 from its official GitHub release into a temporary
