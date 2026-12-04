@@ -85,8 +85,8 @@ section-coming-step = This section will be enabled in the next B2 step.
 
 validation-header = Validation errors:
 validation-no-items = The widget must contain at least one item.
-validation-poll-range = Sensor poll interval must be within 500..=5000 ms.
-validation-gpu-poll-range = GPU poll interval must be within 1000..=60000 ms.
+validation-poll-range = Sensor poll interval must be within 250..=10000 ms.
+validation-gpu-poll-range = GPU poll interval must be within 250..=60000 ms.
 validation-lhm-url-loopback = Invalid LibreHardwareMonitor URL: only local HTTP loopback is allowed (localhost, 127.0.0.1, or [::1]).
 
 fallback-dx12-title = Oxide Monitor — Settings Fallback

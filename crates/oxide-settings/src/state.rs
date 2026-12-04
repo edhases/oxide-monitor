@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use oxide_core::{
     AutostartStatusFile, Config, DiskSample, GpuSample, GpuVendor, HardwareInventory, HistoryStore,
+    MAX_GPU_POLL_MS, MAX_POLL_INTERVAL_MS, MIN_GPU_POLL_MS, MIN_POLL_INTERVAL_MS,
     MonitorDescriptor, Snapshot, TempSource, find_builtin_preset, load_autostart_status,
 };
 use oxide_ipc::{CommitStatus, MonitorToSettings};
@@ -445,10 +446,10 @@ pub fn validate_config(cfg: &Config, i18n: &SettingsI18n) -> Vec<String> {
     if cfg.items.is_empty() {
         errors.push(i18n.t("validation-no-items"));
     }
-    if !(500..=5_000).contains(&cfg.general.poll_interval_ms) {
+    if !(MIN_POLL_INTERVAL_MS..=MAX_POLL_INTERVAL_MS).contains(&cfg.general.poll_interval_ms) {
         errors.push(i18n.t("validation-poll-range"));
     }
-    if !(1_000..=60_000).contains(&cfg.general.gpu_poll_ms) {
+    if !(MIN_GPU_POLL_MS..=MAX_GPU_POLL_MS).contains(&cfg.general.gpu_poll_ms) {
         errors.push(i18n.t("validation-gpu-poll-range"));
     }
     if cfg.providers.lhm_http

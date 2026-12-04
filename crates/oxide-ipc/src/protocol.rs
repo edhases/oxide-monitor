@@ -7,11 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::IpcError;
 
-/// Current wire protocol version. Client and server reject mismatched versions on `Hello`.
-pub const IPC_PROTOCOL_VERSION: u32 = 1;
-
-/// Maximum serialized payload size per frame (2 MiB).
-pub const MAX_IPC_FRAME_BYTES: usize = 2 * 1024 * 1024;
+/// Wire protocol constants shared with `oxide-core` (single source of truth).
+pub use oxide_core::ipc::{IPC_PROTOCOL_VERSION, MAX_IPC_FRAME_BYTES};
 
 /// Fixed Named Pipe path used by `oxide-monitor.exe` (`FILE_FLAG_FIRST_PIPE_INSTANCE`).
 pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\oxide-ui-v1";

@@ -11,13 +11,11 @@ use std::time::{Duration, Instant};
 
 use oxide_core::{Config, CpuTempSource};
 
-/// Protect the samplers and the UI from a pathological config value.
-pub const MIN_POLL_INTERVAL_MS: u64 = 250;
-pub const MAX_POLL_INTERVAL_MS: u64 = 10_000;
-
-/// Mirrors the clamp applied by `GpuSampler::new_with_interval`.
-pub const MIN_GPU_POLL_MS: u64 = 250;
-pub const MAX_GPU_POLL_MS: u64 = 60_000;
+/// Sampling bounds are owned by `oxide-core` so the schema, samplers and Settings
+/// cannot drift apart. Re-exported here for existing sampler callers.
+pub use oxide_core::{
+    MAX_GPU_POLL_MS, MAX_POLL_INTERVAL_MS, MIN_GPU_POLL_MS, MIN_POLL_INTERVAL_MS,
+};
 
 /// The subset of `general.*` that affects sampling.
 #[derive(Clone, Debug, PartialEq, Eq)]

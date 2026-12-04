@@ -95,8 +95,8 @@ impl ProviderSource {
 /// Log-visible provider state; compared by value so `tracing` fires once per transition.
 #[derive(Clone, Debug, PartialEq)]
 enum State {
-    Hwinfo,
-    Lhm,
+    /// A provider id (for example `hwinfo` or `lhm_http`) is supplying readings.
+    Active(&'static str),
     Unavailable(String),
 }
 
@@ -166,34 +166,263 @@ impl ProviderTrack {
     }
 }
 
+/// One optional external temperature backend.
+///
+/// Providers are polled in registration order. The first enabled provider that
+/// returns readings becomes the snapshot source. A lower-priority provider can
+/// still be polled for status refresh while a higher-priority provider is active
+/// (see [`SensorProvider::status_due`]).
+///
+/// To add a backend, implement this trait and register it in
+/// [`ExternalSensors::new`] (or [`ExternalSensors::register`]). New provider ids
+/// should also be mapped in `provider_source` so the widget can label them.
+///
+/// The registry is owned by the single external-provider worker thread, so the
+/// trait intentionally does not require `Send` (HWiNFO keeps a mapped view).
+pub trait SensorProvider {
+    /// Stable identifier used by the UI (`hwinfo`, `lhm_http`, ...).
+    fn id(&self) -> &'static str;
+    /// Human-readable name shown in Settings.
+    fn display_name(&self) -> &'static str;
+    /// Whether the provider is enabled in the current configuration.
+    fn is_enabled(&self) -> bool;
+    /// Whether this provider should be polled for status even when a
+    /// higher-priority provider produced readings. Defaults to `false`.
+    fn status_due(&self, _now: Instant) -> bool {
+        false
+    }
+    /// Poll the provider and update its status. Returns empty readings when the
+    /// provider is disabled, unavailable or has no temperature data.
+    fn poll(&mut self, now: Instant, now_unix: i64) -> ProviderReadings;
+    /// Current status for the Settings/Flyout surface.
+    fn status(&self) -> ProviderStatus;
+    /// Apply a live configuration change.
+    fn reconfigure(&mut self, config: &ProvidersConfig);
+}
+
+struct HwinfoProvider {
+    enabled: bool,
+    reader: HwinfoReader,
+    track: ProviderTrack,
+}
+
+impl HwinfoProvider {
+    fn new(config: &ProvidersConfig) -> Self {
+        let mut provider = Self {
+            enabled: config.hwinfo,
+            reader: HwinfoReader::new(),
+            track: ProviderTrack::default(),
+        };
+        provider.reset_track();
+        provider
+    }
+
+    fn reset_track(&mut self) {
+        if self.enabled {
+            self.track.pending();
+        } else {
+            self.track.disable();
+        }
+    }
+}
+
+impl SensorProvider for HwinfoProvider {
+    fn id(&self) -> &'static str {
+        "hwinfo"
+    }
+
+    fn display_name(&self) -> &'static str {
+        "HWiNFO"
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    fn poll(&mut self, now: Instant, now_unix: i64) -> ProviderReadings {
+        if !self.enabled {
+            self.track.disable();
+            return ProviderReadings::default();
+        }
+        match self.reader.poll(now_unix) {
+            Ok(readings) if !readings.is_empty() => {
+                self.track.succeeded(&readings, now);
+                readings
+            }
+            Ok(_) => {
+                self.track
+                    .failed(ProviderHealth::Error, "no temperature readings");
+                ProviderReadings::default()
+            }
+            Err(err) => {
+                let (health, detail) = hwinfo_health(&err);
+                self.track.failed(health, detail);
+                ProviderReadings::default()
+            }
+        }
+    }
+
+    fn status(&self) -> ProviderStatus {
+        self.track
+            .to_status(self.id(), self.display_name(), self.enabled)
+    }
+
+    fn reconfigure(&mut self, config: &ProvidersConfig) {
+        if self.enabled == config.hwinfo {
+            return;
+        }
+        self.enabled = config.hwinfo;
+        self.reader = HwinfoReader::new();
+        self.reset_track();
+    }
+}
+
+struct LhmProvider {
+    enabled: bool,
+    url: String,
+    client: Option<LhmClient>,
+    /// Set once when the configured URL is rejected (for example a non-loopback host).
+    url_error: Option<String>,
+    track: ProviderTrack,
+    last_probe: Option<Instant>,
+}
+
+impl LhmProvider {
+    fn new(config: &ProvidersConfig) -> Self {
+        let mut provider = Self {
+            enabled: config.lhm_http,
+            url: config.lhm_url.clone(),
+            client: None,
+            url_error: None,
+            track: ProviderTrack::default(),
+            last_probe: None,
+        };
+        provider.reset_track();
+        provider
+    }
+
+    fn reset_track(&mut self) {
+        if self.enabled {
+            self.track.pending();
+        } else {
+            self.track.disable();
+        }
+    }
+
+    fn ensure_client(&mut self) {
+        if self.client.is_some() || self.url_error.is_some() {
+            return;
+        }
+        match LhmClient::new(&self.url) {
+            Ok(client) => self.client = Some(client),
+            Err(err) => {
+                tracing::warn!(
+                    target: "oxide_providers",
+                    url = %self.url,
+                    error = %err,
+                    "refusing to use LHM endpoint"
+                );
+                self.url_error = Some(err.to_string());
+            }
+        }
+    }
+}
+
+impl SensorProvider for LhmProvider {
+    fn id(&self) -> &'static str {
+        "lhm_http"
+    }
+
+    fn display_name(&self) -> &'static str {
+        "LibreHardwareMonitor"
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    fn status_due(&self, now: Instant) -> bool {
+        self.last_probe
+            .is_none_or(|last| now.duration_since(last) >= LHM_STATUS_PROBE_INTERVAL)
+    }
+
+    fn poll(&mut self, now: Instant, _now_unix: i64) -> ProviderReadings {
+        if !self.enabled {
+            self.track.disable();
+            return ProviderReadings::default();
+        }
+        self.last_probe = Some(now);
+        self.ensure_client();
+        match self.client.as_mut().map(LhmClient::poll) {
+            Some(Ok(readings)) if !readings.is_empty() => {
+                self.track.succeeded(&readings, now);
+                readings
+            }
+            Some(Ok(_)) => {
+                self.track
+                    .failed(ProviderHealth::Error, "no temperature readings");
+                ProviderReadings::default()
+            }
+            Some(Err(err)) => {
+                let (health, detail) = lhm_health(&err);
+                self.track.failed(health, detail);
+                ProviderReadings::default()
+            }
+            None => {
+                if let Some(error) = &self.url_error {
+                    self.track
+                        .failed(ProviderHealth::Error, format!("refusing endpoint: {error}"));
+                } else {
+                    self.track
+                        .failed(ProviderHealth::NotRunning, "client unavailable");
+                }
+                ProviderReadings::default()
+            }
+        }
+    }
+
+    fn status(&self) -> ProviderStatus {
+        self.track
+            .to_status(self.id(), self.display_name(), self.enabled)
+    }
+
+    fn reconfigure(&mut self, config: &ProvidersConfig) {
+        if self.enabled == config.lhm_http && self.url == config.lhm_url {
+            return;
+        }
+        self.enabled = config.lhm_http;
+        self.url = config.lhm_url.clone();
+        self.client = None;
+        self.url_error = None;
+        self.last_probe = None;
+        self.reset_track();
+    }
+}
+
 pub struct ExternalSensors {
     config: ProvidersConfig,
-    hwinfo: HwinfoReader,
-    lhm: Option<LhmClient>,
-    /// Set once when the configured LHM URL is rejected (e.g. non-loopback host).
-    lhm_url_error: Option<String>,
+    providers: Vec<Box<dyn SensorProvider>>,
     state: Option<State>,
     source: ProviderSource,
-    hwinfo_track: ProviderTrack,
-    lhm_track: ProviderTrack,
-    last_lhm_probe: Option<Instant>,
 }
 
 impl ExternalSensors {
     pub fn new(config: ProvidersConfig) -> Self {
-        let mut sensors = Self {
-            config,
-            hwinfo: HwinfoReader::new(),
-            lhm: None,
-            lhm_url_error: None,
+        Self {
+            config: config.clone(),
+            providers: vec![
+                Box::new(HwinfoProvider::new(&config)),
+                Box::new(LhmProvider::new(&config)),
+            ],
             state: None,
             source: ProviderSource::None,
-            hwinfo_track: ProviderTrack::default(),
-            lhm_track: ProviderTrack::default(),
-            last_lhm_probe: None,
-        };
-        sensors.refresh_tracks_for_config();
-        sensors
+        }
+    }
+
+    /// Register an additional provider (for example a future vendor backend).
+    /// It is polled after the built-in providers.
+    pub fn register(&mut self, provider: Box<dyn SensorProvider>) {
+        self.providers.push(provider);
     }
 
     /// Apply a new provider config without restarting the monitor.
@@ -204,20 +433,10 @@ impl ExternalSensors {
         if self.config == config {
             return;
         }
-        let hwinfo_changed = self.config.hwinfo != config.hwinfo;
-        let lhm_changed =
-            self.config.lhm_http != config.lhm_http || self.config.lhm_url != config.lhm_url;
+        for provider in &mut self.providers {
+            provider.reconfigure(&config);
+        }
         self.config = config;
-
-        if hwinfo_changed {
-            self.hwinfo = HwinfoReader::new();
-        }
-        if lhm_changed {
-            self.lhm = None;
-            self.lhm_url_error = None;
-            self.last_lhm_probe = None;
-        }
-        self.refresh_tracks_for_config();
         self.state = None;
         self.source = ProviderSource::None;
 
@@ -235,92 +454,54 @@ impl ExternalSensors {
     pub fn poll(&mut self) -> ProviderReadings {
         let now = Instant::now();
         let now_unix = unix_now();
-        let mut hwinfo_readings: Option<ProviderReadings> = None;
-        let mut lhm_readings: Option<ProviderReadings> = None;
-        let mut reasons: Vec<String> = Vec::new();
+        let mut winner: Option<(&'static str, ProviderReadings)> = None;
 
-        if self.config.hwinfo {
-            match self.hwinfo.poll(now_unix) {
-                Ok(readings) if !readings.is_empty() => {
-                    self.hwinfo_track.succeeded(&readings, now);
-                    hwinfo_readings = Some(readings);
-                }
-                Ok(_) => {
-                    self.hwinfo_track
-                        .failed(ProviderHealth::Error, "no temperature readings");
-                    reasons.push("HWiNFO: no temperature readings".to_string());
-                }
-                Err(err) => {
-                    let (health, detail) = hwinfo_health(&err);
-                    self.hwinfo_track.failed(health, detail.clone());
-                    reasons.push(format!("HWiNFO: {detail}"));
-                }
+        for provider in &mut self.providers {
+            if !provider.is_enabled() {
+                continue;
             }
-        } else {
-            self.hwinfo_track.disable();
+            // The highest-priority enabled provider always runs. Lower-priority
+            // providers run only when the winner has no data yet or when their
+            // status is due for a refresh (LHM probes every 5 s while HWiNFO wins).
+            if winner.is_some() && !provider.status_due(now) {
+                continue;
+            }
+            let readings = provider.poll(now, now_unix);
+            if winner.is_none() && !readings.is_empty() {
+                winner = Some((provider.id(), readings));
+            }
         }
 
-        if self.config.lhm_http {
-            let due = hwinfo_readings.is_none()
-                || self
-                    .last_lhm_probe
-                    .is_none_or(|last| now.duration_since(last) >= LHM_STATUS_PROBE_INTERVAL);
-            if due {
-                self.last_lhm_probe = Some(now);
-                self.ensure_lhm();
-                match self.lhm.as_mut().map(LhmClient::poll) {
-                    Some(Ok(readings)) if !readings.is_empty() => {
-                        self.lhm_track.succeeded(&readings, now);
-                        lhm_readings = Some(readings);
-                    }
-                    Some(Ok(_)) => {
-                        self.lhm_track
-                            .failed(ProviderHealth::Error, "no temperature readings");
-                        reasons.push("LHM: no temperature readings".to_string());
-                    }
-                    Some(Err(err)) => {
-                        let (health, detail) = lhm_health(&err);
-                        self.lhm_track.failed(health, detail.clone());
-                        reasons.push(format!("LHM: {detail}"));
-                    }
-                    None => {
-                        if let Some(error) = &self.lhm_url_error {
-                            let detail = format!("refusing endpoint: {error}");
-                            self.lhm_track.failed(ProviderHealth::Error, detail.clone());
-                            reasons.push(format!("LHM: {detail}"));
-                        } else {
-                            self.lhm_track
-                                .failed(ProviderHealth::NotRunning, "client unavailable");
-                            reasons.push("LHM: client unavailable".to_string());
-                        }
-                    }
-                }
-            }
-        } else {
-            self.lhm_track.disable();
-        }
-
-        match (hwinfo_readings, lhm_readings) {
-            (Some(readings), _) => {
-                self.set_state(State::Hwinfo);
+        match winner {
+            Some((id, readings)) => {
+                self.set_state(State::Active(id));
                 readings
             }
-            (None, Some(readings)) => {
-                self.set_state(State::Lhm);
-                readings
-            }
-            (None, None) => {
-                let reason = if !self.config.hwinfo && !self.config.lhm_http {
-                    "temperature providers disabled".to_string()
-                } else {
-                    reasons
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| "no external temperature provider available".to_string())
-                };
+            None => {
+                let reason = self.unavailable_reason();
                 self.set_state(State::Unavailable(reason));
                 ProviderReadings::default()
             }
+        }
+    }
+
+    /// First actionable detail from an enabled provider, or a generic reason.
+    fn unavailable_reason(&self) -> String {
+        let mut any_enabled = false;
+        for provider in &self.providers {
+            if !provider.is_enabled() {
+                continue;
+            }
+            any_enabled = true;
+            let status = provider.status();
+            if !status.detail.is_empty() {
+                return status.detail;
+            }
+        }
+        if any_enabled {
+            "no external temperature provider available".to_string()
+        } else {
+            "temperature providers disabled".to_string()
         }
     }
 
@@ -329,45 +510,12 @@ impl ExternalSensors {
         self.source
     }
 
-    /// Current HWiNFO/LHM status, in UI order.
+    /// Current provider statuses, in registration (UI) order.
     pub fn statuses(&self) -> Vec<ProviderStatus> {
-        vec![
-            self.hwinfo_track
-                .to_status("hwinfo", "HWiNFO", self.config.hwinfo),
-            self.lhm_track
-                .to_status("lhm_http", "LibreHardwareMonitor", self.config.lhm_http),
-        ]
-    }
-
-    fn refresh_tracks_for_config(&mut self) {
-        if self.config.hwinfo {
-            self.hwinfo_track.pending();
-        } else {
-            self.hwinfo_track.disable();
-        }
-        if self.config.lhm_http {
-            self.lhm_track.pending();
-        } else {
-            self.lhm_track.disable();
-        }
-    }
-
-    fn ensure_lhm(&mut self) {
-        if self.lhm.is_some() || self.lhm_url_error.is_some() {
-            return;
-        }
-        match LhmClient::new(&self.config.lhm_url) {
-            Ok(client) => self.lhm = Some(client),
-            Err(err) => {
-                tracing::warn!(
-                    target: "oxide_providers",
-                    url = %self.config.lhm_url,
-                    error = %err,
-                    "refusing to use LHM endpoint"
-                );
-                self.lhm_url_error = Some(err.to_string());
-            }
-        }
+        self.providers
+            .iter()
+            .map(|provider| provider.status())
+            .collect()
     }
 
     fn set_state(&mut self, state: State) {
@@ -375,22 +523,14 @@ impl ExternalSensors {
             return;
         }
 
-        let was_active = matches!(self.state.as_ref(), Some(State::Hwinfo) | Some(State::Lhm));
+        let was_active = matches!(self.state.as_ref(), Some(State::Active(_)));
 
         match &state {
-            State::Hwinfo => {
-                self.source = ProviderSource::Hwinfo;
+            State::Active(id) => {
+                self.source = provider_source(id);
                 tracing::info!(
                     target: "oxide_providers",
-                    provider = "hwinfo",
-                    "external temperature provider active"
-                );
-            }
-            State::Lhm => {
-                self.source = ProviderSource::Lhm;
-                tracing::info!(
-                    target: "oxide_providers",
-                    provider = "lhm",
+                    provider = *id,
                     "external temperature provider active"
                 );
             }
@@ -413,6 +553,15 @@ impl ExternalSensors {
         }
 
         self.state = Some(state);
+    }
+}
+
+/// Map a provider id to the source label used by the app and widget.
+fn provider_source(id: &str) -> ProviderSource {
+    match id {
+        "hwinfo" => ProviderSource::Hwinfo,
+        "lhm_http" => ProviderSource::Lhm,
+        _ => ProviderSource::None,
     }
 }
 

@@ -6,9 +6,7 @@ use std::io::{self, Read, Write};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::Config;
-use crate::history::HistorySliceDto;
-use crate::inventory::{HardwareInventory, ProviderStatus};
+use crate::inventory::ProviderStatus;
 use crate::metrics::{
     CpuSample, DiskSample, GpuSample, GpuVendor, MemorySample, NetworkSample, Snapshot, TempSource,
 };
@@ -242,57 +240,6 @@ fn parse_gpu_vendor(s: &str) -> GpuVendor {
         "qualcomm" => GpuVendor::Qualcomm,
         _ => GpuVendor::Unknown,
     }
-}
-
-/// Messages sent from `oxide-monitor.exe` to `oxide-settings.exe`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum MonitorToSettings {
-    HelloAck {
-        protocol_version: u32,
-        app_version: String,
-        arch: String,
-        config_path: String,
-        portable_mode: bool,
-        active_config: Box<Config>,
-        monitors: Vec<MonitorDescriptor>,
-    },
-    TelemetryTick {
-        snapshot: SnapshotDto,
-        history: HistorySliceDto,
-        inventory: HardwareInventory,
-    },
-    MonitorsChanged {
-        monitors: Vec<MonitorDescriptor>,
-    },
-    CommitResult {
-        ok: bool,
-        error: Option<String>,
-    },
-    FocusTab {
-        tab: String,
-    },
-}
-
-/// Messages sent from `oxide-settings.exe` to `oxide-monitor.exe`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum SettingsToMonitor {
-    Hello {
-        protocol_version: u32,
-        focus_tab: Option<String>,
-    },
-    PreviewConfig {
-        config: Box<Config>,
-    },
-    CommitConfig {
-        config: Box<Config>,
-    },
-    RevertConfig,
-    ProbeProvider {
-        provider_id: String,
-    },
-    Ping,
 }
 
 /// Write a length-prefixed payload frame (`u32 LE` + payload bytes).

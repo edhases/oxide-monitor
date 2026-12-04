@@ -1,7 +1,10 @@
 //! Tab 1: Built-in Presets gallery + complete `GeneralConfig` editor (no HWiNFO/LHM toggles).
 
 use eframe::egui::{self, Color32, RichText};
-use oxide_core::{AUTOSTART_TASK_NAME, AutostartStatusFile, CpuTempSource, builtin_presets};
+use oxide_core::{
+    AUTOSTART_TASK_NAME, AutostartStatusFile, CpuTempSource, MAX_GPU_POLL_MS, MAX_POLL_INTERVAL_MS,
+    MIN_GPU_POLL_MS, MIN_POLL_INTERVAL_MS, builtin_presets,
+};
 
 use crate::i18n::SettingsI18n;
 use crate::state::SettingsState;
@@ -298,9 +301,12 @@ pub fn ui(
                 ui.label(i18n.t("field-poll-interval"));
                 if ui
                     .add(
-                        egui::Slider::new(&mut state.draft.general.poll_interval_ms, 500..=5_000)
-                            .step_by(100.0)
-                            .suffix(" ms"),
+                        egui::Slider::new(
+                            &mut state.draft.general.poll_interval_ms,
+                            MIN_POLL_INTERVAL_MS..=MAX_POLL_INTERVAL_MS,
+                        )
+                        .step_by(50.0)
+                        .suffix(" ms"),
                     )
                     .changed()
                 {
@@ -312,9 +318,12 @@ pub fn ui(
                 ui.label(i18n.t("field-gpu-poll"));
                 if ui
                     .add(
-                        egui::Slider::new(&mut state.draft.general.gpu_poll_ms, 1_000..=60_000)
-                            .step_by(500.0)
-                            .suffix(" ms"),
+                        egui::Slider::new(
+                            &mut state.draft.general.gpu_poll_ms,
+                            MIN_GPU_POLL_MS..=MAX_GPU_POLL_MS,
+                        )
+                        .step_by(250.0)
+                        .suffix(" ms"),
                     )
                     .changed()
                 {

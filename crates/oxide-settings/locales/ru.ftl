@@ -85,8 +85,8 @@ section-coming-step = Раздел будет активирован на сле
 
 validation-header = Ошибки валидации:
 validation-no-items = В виджете должен быть хотя бы один элемент.
-validation-poll-range = Интервал опроса должен быть в пределах 500..=5000 мс.
-validation-gpu-poll-range = Интервал опроса GPU должен быть в пределах 1000..=60000 мс.
+validation-poll-range = Интервал опроса должен быть в пределах 250..=10000 мс.
+validation-gpu-poll-range = Интервал опроса GPU должен быть в пределах 250..=60000 мс.
 validation-lhm-url-loopback = Недопустимый URL LibreHardwareMonitor: разрешён только локальный HTTP (localhost, 127.0.0.1 или [::1]).
 
 fallback-dx12-title = Oxide Monitor — Резервный режим настроек

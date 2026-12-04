@@ -26,7 +26,7 @@ mod pdh_gpu;
 
 use std::time::{Duration, Instant};
 
-use oxide_core::{GpuSample, GpuVendor, TempSource};
+use oxide_core::{GpuSample, GpuVendor, MAX_GPU_POLL_MS, MIN_GPU_POLL_MS, TempSource};
 
 use crate::adlx::AdlxBackend;
 use crate::intel::IntelBackend;
@@ -38,8 +38,8 @@ use crate::pdh_gpu::GpuEngineQuery;
 const DEFAULT_GPU_POLL_INTERVAL_MS: u64 = 3_000;
 
 /// Protect the driver from a pathological config value.
-const MIN_POLL_INTERVAL_MS: u64 = 250;
-const MAX_POLL_INTERVAL_MS: u64 = 60_000;
+const MIN_POLL_INTERVAL_MS: u64 = MIN_GPU_POLL_MS;
+const MAX_POLL_INTERVAL_MS: u64 = MAX_GPU_POLL_MS;
 
 /// DXGI adapter enumeration is stable for seconds at a time; re-enumerating it
 /// every 1 Hz tick costs a COM factory, adapter names and UTF-16 decoding.

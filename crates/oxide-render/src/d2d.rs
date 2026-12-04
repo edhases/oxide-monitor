@@ -93,6 +93,7 @@ pub struct WidgetRenderer {
     fonts: Option<CachedFonts>,
     dib: DibSurface,
     last_hash: u64,
+    last_seq: u64,
     last_dpi: u32,
     last_vertical: bool,
     last_layout: WidgetLayout,
@@ -172,6 +173,7 @@ impl WidgetRenderer {
             fonts: None,
             dib,
             last_hash: 0,
+            last_seq: u64::MAX,
             last_dpi: 0,
             last_vertical: false,
             last_layout: WidgetLayout::default(),
@@ -220,6 +222,20 @@ impl WidgetRenderer {
     ) -> Result<Option<RenderedFrame<'_>>, RenderError> {
         let dpi = dpi.max(48);
         let palette = theme_ctx.resolve_palette(&config.general.theme);
+
+        // Cheap early-out before formatting and allocating the display model: an
+        // unchanged snapshot/DPI/orientation cannot produce a new frame. Config or
+        // theme changes call `invalidate()` (which clears `last_hash`), and preview
+        // frames pass `force = true`.
+        if !force
+            && self.last_hash != 0
+            && self.last_seq == snapshot.seq
+            && self.last_dpi == dpi
+            && self.last_vertical == vertical_taskbar
+        {
+            return Ok(None);
+        }
+
         let model = DisplayModelBuilder::build(config, snapshot, history, &palette, extra);
 
         if !force
@@ -232,6 +248,7 @@ impl WidgetRenderer {
 
         self.render_model(config, &model, &palette, dpi, vertical_taskbar)?;
         self.last_hash = model.content_hash;
+        self.last_seq = snapshot.seq;
         self.last_dpi = dpi;
         self.last_vertical = vertical_taskbar;
 

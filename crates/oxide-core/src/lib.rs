@@ -27,11 +27,12 @@ pub use config::{
     ColumnSizing, Config, ConfigError, CpuTempSource, DiskTarget, EdgeInsets, FillOrder,
     FlyoutBackdrop, FlyoutConfig, FlyoutTrigger, FontSpec, GameModeAction, GameModeConfig,
     GeneralConfig, GpuTarget, GridSlot, GroupStyle, InteractionsConfig, ItemConfig, ItemId,
-    ItemVisual, LayoutConfig, LayoutGroupConfig, LayoutMode, MemoryDisplayMode, MetricSource,
-    MonitorTarget, ProgressStyle, ProvidersConfig, SizeMode, SparklinePlacement, SparklineScale,
-    SparklineStyle, SurfaceConfig, TaskbarAnchor, TaskbarBackend, TaskbarConfig, ThroughputDir,
-    TypographyConfig, ValueAlign, WheelAction, WidgetRenderSize, WidthMode, config_hash_bytes,
-    default_items, thermal_gradient,
+    ItemVisual, LayoutConfig, LayoutGroupConfig, LayoutMode, MAX_GPU_POLL_MS, MAX_POLL_INTERVAL_MS,
+    MIN_GPU_POLL_MS, MIN_POLL_INTERVAL_MS, MemoryDisplayMode, MetricSource, MonitorTarget,
+    ProgressStyle, ProvidersConfig, SizeMode, SparklinePlacement, SparklineScale, SparklineStyle,
+    SurfaceConfig, TaskbarAnchor, TaskbarBackend, TaskbarConfig, ThroughputDir, TypographyConfig,
+    ValueAlign, WheelAction, WidgetRenderSize, WidthMode, config_hash_bytes, default_items,
+    thermal_gradient,
 };
 pub use display_model::{
     DataQuality, DisplayItemModel, DisplayModel, DisplayModelBuilder, ExtraTelemetry, select_disk,
@@ -54,8 +55,8 @@ pub use inventory::{
     ProviderHealth, ProviderStatus, entity_catalog, infer_gpu_role,
 };
 pub use ipc::{
-    IPC_PROTOCOL_VERSION, MAX_IPC_FRAME_BYTES, MonitorDescriptor, MonitorToSettings,
-    SettingsToMonitor, SnapshotDto, read_frame, settings_pipe_name, write_frame,
+    IPC_PROTOCOL_VERSION, MAX_IPC_FRAME_BYTES, MonitorDescriptor, SnapshotDto, read_frame,
+    settings_pipe_name, write_frame,
 };
 pub use metrics::{
     CpuSample, DiskSample, GpuSample, GpuVendor, MemorySample, NetworkSample, Snapshot, TempSource,
