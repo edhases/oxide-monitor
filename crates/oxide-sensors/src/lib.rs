@@ -104,7 +104,7 @@ impl NativeSensors {
         let mut cpu = self.cpu.poll();
         let memory = self.memory.poll();
         let disks = self.disk.poll_all();
-        let disk = self.disk.poll();
+        let disk = self.disk.primary_from(&disks);
         let gpus = self.gpu.poll_all();
         let gpu = select_primary_gpu(&gpus, self.settings.preferred_gpu_luid());
 

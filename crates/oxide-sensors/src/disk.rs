@@ -62,11 +62,6 @@ const EMPTY_RESCAN_INTERVAL: Duration = Duration::from_secs(30);
 /// driver update) is re-attempted at this cadence instead of staying empty for
 /// the whole session. Failures never retry on every tick.
 const PDH_RETRY_INTERVAL: Duration = Duration::from_secs(60);
-/// `poll()` and `poll_all()` are usually called together for one snapshot.
-/// Reuse the result of a just-completed sample instead of collecting PDH
-/// counters twice within the same tick (a second immediate collect produces
-/// invalid rate deltas).
-const SAMPLE_CACHE_TTL: Duration = Duration::from_millis(250);
 
 const TEMP_HEADER_LEN: usize = 24;
 const TEMP_ENTRY_LEN: usize = 16;
@@ -708,7 +703,6 @@ pub(crate) struct DiskSampler {
     total_activity: Option<f32>,
     total_read: Option<f64>,
     total_write: Option<f64>,
-    cache: Option<(Instant, Vec<DiskSample>)>,
 }
 
 impl DiskSampler {
@@ -727,7 +721,6 @@ impl DiskSampler {
             total_activity: None,
             total_read: None,
             total_write: None,
-            cache: None,
         };
         sampler.open_counters(Instant::now());
         sampler.rescan(Instant::now());
@@ -775,29 +768,21 @@ impl DiskSampler {
         opened
     }
 
-    /// Primary disk for the single-disk widget.
-    pub(crate) fn poll(&mut self) -> DiskSample {
-        let disks = self.poll_all();
+    /// Pick the primary disk from an already collected sample list, so one
+    /// snapshot does not collect and clone the disk list twice.
+    pub(crate) fn primary_from(&self, disks: &[DiskSample]) -> DiskSample {
         let totals = CounterSample {
             total_activity: self.total_activity,
             total_read: self.total_read,
             total_write: self.total_write,
             ..CounterSample::default()
         };
-        select_primary(&disks, self.explicit_index, &totals)
+        select_primary(disks, self.explicit_index, &totals)
     }
 
     /// All discovered physical disks, in `PhysicalDriveN` order.
     pub(crate) fn poll_all(&mut self) -> Vec<DiskSample> {
-        if let Some((sampled_at, disks)) = &self.cache
-            && sampled_at.elapsed() < SAMPLE_CACHE_TTL
-        {
-            return disks.clone();
-        }
-
-        let disks = self.collect_samples();
-        self.cache = Some((Instant::now(), disks.clone()));
-        disks
+        self.collect_samples()
     }
 
     fn collect_samples(&mut self) -> Vec<DiskSample> {
@@ -964,7 +949,6 @@ impl DiskSampler {
         }
 
         self.drives = drives;
-        self.cache = None;
         self.next_rescan = now
             + if self.drives.is_empty() {
                 EMPTY_RESCAN_INTERVAL

@@ -32,12 +32,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, IsWindow,
     KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, MSG, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TranslateMessage, WM_CAPTURECHANGED, WM_CLOSE, WM_CONTEXTMENU,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCDESTROY, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SetCoalescableTimer, SetLayeredWindowAttributes, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_CAPTURECHANGED, WM_CLOSE,
+    WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE,
+    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -423,8 +424,11 @@ pub fn run(
         }
     }
 
-    if unsafe { SetTimer(Some(hwnd), TIMER_TICK_ID, 1000, None) } == 0 {
-        warn!("SetTimer failed");
+    // A coalescable timer lets Windows batch this wake-up with other system timers;
+    // the 100 ms tolerance is invisible for a 1 Hz text widget and avoids a separate
+    // high-resolution wake-up every second.
+    if unsafe { SetCoalescableTimer(Some(hwnd), TIMER_TICK_ID, 1000, None, 100) } == 0 {
+        warn!("SetCoalescableTimer failed");
     }
 
     state.apply_visibility(hwnd, true);
@@ -1376,27 +1380,25 @@ impl UiState {
             }
         }
 
-        // Periodically refresh fullscreen/geometry state as a safety net alongside WinEventHooks.
-        self.auto_game_hidden = should_auto_hide_for_game_or_fullscreen(&self.config, &self.geom);
-        self.publish_game_mode();
-        if self.ticks.is_multiple_of(2) && self.drag.is_none() {
-            self.refresh_geometry();
+        // WinEvent hooks react to foreground/fullscreen changes immediately; this
+        // periodic re-check is only a safety net. Doing it every second tick avoids
+        // `OpenProcess`/DWM/`SHQueryUserNotificationState` calls on every tick.
+        if self.ticks.is_multiple_of(2) {
+            self.auto_game_hidden =
+                should_auto_hide_for_game_or_fullscreen(&self.config, &self.geom);
+            self.publish_game_mode();
+            if self.drag.is_none() {
+                self.refresh_geometry();
+            }
         }
 
         self.apply_visibility(hwnd, false);
 
         if self.visible && self.drag.is_none() {
-            // The taskbar is topmost too, so periodically put the overlay back on top.
-            unsafe {
-                let _ = SetWindowPos(
-                    hwnd,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
+            // The foreground/taskbar hooks restore z-order right after a click; a
+            // 5 s safety re-raise is enough and avoids a `SetWindowPos` every tick.
+            if self.ticks.is_multiple_of(5) {
+                self.raise_above_taskbar(hwnd);
             }
             if self.ticks.is_multiple_of(2) {
                 self.reposition(hwnd, false);

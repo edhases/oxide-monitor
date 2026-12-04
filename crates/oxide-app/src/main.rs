@@ -15,8 +15,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use oxide_core::{
-    Config, PawnioCommand, PawnioState, PawnioStatus, ProviderUpdateStatus, ProvidersConfig,
-    Snapshot, TempSource,
+    Config, PawnioCommand, PawnioState, PawnioStatus, ProviderStatus, ProviderUpdateStatus,
+    ProvidersConfig, Snapshot, TempSource,
 };
 use oxide_pawnio_host::{
     Action as PawnioAction, Controller as PawnioController, Event as PawnioEvent, HELPER_VERSION,
@@ -42,9 +42,13 @@ const POLL_INTERVAL: Duration = Duration::from_millis(1000);
 const PANIC_BACKOFF: Duration = Duration::from_secs(5);
 /// Official version checks are cached for 24 h; re-evaluate the installed state this often.
 const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
-/// How often the update thread wakes to notice a config change or shutdown.
-const UPDATE_WAKE_INTERVAL: Duration = Duration::from_secs(30);
-/// How long shutdown waits for the sensor thread before detaching it.
+/// How often the update thread re-checks config/shutdown. The expensive version
+/// check itself is cached, so this only notices Settings Apply and shutdown.
+const UPDATE_POLL_INTERVAL: Duration = Duration::from_secs(5);
+/// Delay the first official-version check so it does not compete with window and
+/// sensor initialisation (both network fetches share a 30 s timeout).
+const UPDATE_STARTUP_DELAY: Duration = Duration::from_secs(15);
+/// How long shutdown waits for a background thread before detaching it.
 const JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Number of samples taken by `--headless` (one per second).
 const HEADLESS_POLLS: usize = 3;
@@ -56,8 +60,14 @@ const PAWNIO_READ_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(60),
     Duration::from_secs(120),
 ];
-/// Longest single sleep while waiting for the next tick, so shutdown is noticed.
-const SLEEP_SLICE: Duration = Duration::from_millis(250);
+/// Wake cadence while the PawnIO helper is starting: connect attempts are cheap,
+/// and the whole handshake is time-boxed to 15 s.
+const PAWNIO_STARTING_INTERVAL: Duration = Duration::from_millis(250);
+/// Wake cadence while the helper is running (CPU temperature is read at 1 Hz).
+const PAWNIO_RUNNING_INTERVAL: Duration = Duration::from_millis(500);
+/// Wake cadence while the helper is stopped, disabled or failed. The loop also
+/// wakes immediately for Start/Stop commands via `recv_timeout`.
+const PAWNIO_IDLE_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Args {
@@ -171,16 +181,23 @@ fn run_gui(show_requested: bool, launched_by_autostart: bool) -> ExitCode {
     let (pawnio_tx, pawnio_rx) = mpsc::channel();
 
     let shared = Arc::new(Mutex::new(Snapshot::default()));
+    let external_shared = Arc::new(Mutex::new(ExternalSnapshot::default()));
     let shutdown = Arc::new(AtomicBool::new(false));
+    let external_thread = spawn_external_thread(
+        Arc::clone(&provider_config),
+        Arc::clone(&sensor_settings),
+        Arc::clone(&external_shared),
+        Arc::clone(&shutdown),
+    );
     let sensor_thread = spawn_sensor_thread(
         Arc::clone(&shared),
         Arc::clone(&shutdown),
         Arc::clone(&sensor_settings),
-        Arc::clone(&provider_config),
+        Arc::clone(&external_shared),
         Arc::clone(&provider_updates),
         Arc::clone(&pawnio_status),
     );
-    spawn_update_thread(
+    let update_thread = spawn_update_thread(
         Arc::clone(&provider_config),
         Arc::clone(&provider_updates),
         Arc::clone(&shutdown),
@@ -211,8 +228,28 @@ fn run_gui(show_requested: bool, launched_by_autostart: bool) -> ExitCode {
     let ui_result = ui.run();
 
     shutdown.store(true, Ordering::SeqCst);
+    // Threads wait on their next tick (or a single parked deadline); unpark them so
+    // shutdown is immediate instead of waiting for the longest poll interval.
+    if let Some(handle) = &sensor_thread {
+        handle.thread().unpark();
+    }
+    if let Some(handle) = &external_thread {
+        handle.thread().unpark();
+    }
+    if let Some(handle) = &update_thread {
+        handle.thread().unpark();
+    }
+    if let Some(handle) = &pawnio_thread {
+        handle.thread().unpark();
+    }
     if let Some(handle) = sensor_thread {
         join_thread(handle, "sensor");
+    }
+    if let Some(handle) = external_thread {
+        join_thread(handle, "external providers");
+    }
+    if let Some(handle) = update_thread {
+        join_thread(handle, "update");
     }
     if let Some(handle) = pawnio_thread {
         join_thread(handle, "PawnIO helper manager");
@@ -318,12 +355,73 @@ fn load_config() -> Config {
     }
 }
 
+/// Spawn the isolated external-temperature worker.
+///
+/// It owns HWiNFO/LHM and publishes an [`ExternalSnapshot`]; the sensor thread
+/// never waits on a shared-memory read or an HTTP timeout.
+fn spawn_external_thread(
+    provider_config: Arc<Mutex<ProvidersConfig>>,
+    sensor_settings: SensorSettingsHandle,
+    external_shared: Arc<Mutex<ExternalSnapshot>>,
+    shutdown: Arc<AtomicBool>,
+) -> Option<JoinHandle<()>> {
+    match thread::Builder::new()
+        .name("oxide-external".into())
+        .spawn(move || external_loop(provider_config, sensor_settings, external_shared, shutdown))
+    {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            tracing::warn!(%err, "failed to spawn external provider thread; temperatures disabled");
+            None
+        }
+    }
+}
+
+fn external_loop(
+    provider_config: Arc<Mutex<ProvidersConfig>>,
+    sensor_settings: SensorSettingsHandle,
+    external_shared: Arc<Mutex<ExternalSnapshot>>,
+    shutdown: Arc<AtomicBool>,
+) {
+    let mut current = clone_provider_config(&provider_config);
+    let mut external = ExternalSensors::new(current.clone());
+    while !shutdown.load(Ordering::Relaxed) {
+        let next = clone_provider_config(&provider_config);
+        if next != current {
+            tracing::info!(
+                hwinfo = next.hwinfo,
+                lhm_http = next.lhm_http,
+                lhm_url = %next.lhm_url,
+                "live provider configuration changed"
+            );
+            external.reconfigure(next.clone());
+            current = next;
+        }
+
+        let published = ExternalSnapshot {
+            readings: external.poll(),
+            source: external.source(),
+            statuses: external.statuses(),
+        };
+        match external_shared.lock() {
+            Ok(mut guard) => *guard = published,
+            Err(poisoned) => *poisoned.into_inner() = published,
+        }
+
+        // Follow the same cadence as the native samplers. A hung LHM request
+        // only delays this worker; the snapshot keeps the previous readings.
+        let interval = clone_settings(&sensor_settings).poll_interval();
+        thread::park_timeout(interval);
+    }
+    tracing::debug!("external provider thread stopped");
+}
+
 /// Spawn the sensor thread. Returns `None` if the thread could not start.
 fn spawn_sensor_thread(
     shared: Arc<Mutex<Snapshot>>,
     shutdown: Arc<AtomicBool>,
     sensor_settings: SensorSettingsHandle,
-    provider_config: Arc<Mutex<ProvidersConfig>>,
+    external_shared: Arc<Mutex<ExternalSnapshot>>,
     provider_updates: Arc<Mutex<Vec<ProviderUpdateStatus>>>,
     pawnio_status: Arc<Mutex<PawnioStatus>>,
 ) -> Option<JoinHandle<()>> {
@@ -334,7 +432,7 @@ fn spawn_sensor_thread(
                 shared,
                 shutdown,
                 sensor_settings,
-                provider_config,
+                external_shared,
                 provider_updates,
                 pawnio_status,
             )
@@ -348,6 +446,32 @@ fn spawn_sensor_thread(
 }
 
 fn clone_provider_config(handle: &Mutex<ProvidersConfig>) -> ProvidersConfig {
+    match handle.lock() {
+        Ok(guard) => guard.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    }
+}
+
+/// Read only the `pawnio` toggle without cloning the whole provider config.
+fn provider_pawnio_enabled(handle: &Mutex<ProvidersConfig>) -> bool {
+    match handle.lock() {
+        Ok(guard) => guard.pawnio,
+        Err(poisoned) => poisoned.into_inner().pawnio,
+    }
+}
+
+/// Latest result published by the external temperature worker.
+///
+/// The sensor thread only copies this already-computed value, so a slow
+/// HWiNFO/LHM request (up to ~620 ms) can never delay the 1 Hz UI tick.
+#[derive(Clone, Debug, Default)]
+struct ExternalSnapshot {
+    readings: ProviderReadings,
+    source: ProviderSource,
+    statuses: Vec<ProviderStatus>,
+}
+
+fn clone_external(handle: &Mutex<ExternalSnapshot>) -> ExternalSnapshot {
     match handle.lock() {
         Ok(guard) => guard.clone(),
         Err(poisoned) => poisoned.into_inner().clone(),
@@ -413,15 +537,13 @@ fn sensor_loop(
     shared: Arc<Mutex<Snapshot>>,
     shutdown: Arc<AtomicBool>,
     sensor_settings: SensorSettingsHandle,
-    provider_config: Arc<Mutex<ProvidersConfig>>,
+    external_shared: Arc<Mutex<ExternalSnapshot>>,
     provider_updates: Arc<Mutex<Vec<ProviderUpdateStatus>>>,
     pawnio_status: Arc<Mutex<PawnioStatus>>,
 ) {
     let mut current_settings = clone_settings(&sensor_settings);
     let mut sensors = NativeSensors::with_settings(&current_settings);
     let mut publisher = GeneralPublisher::new(Config::resolve_path());
-    let mut current_providers = clone_provider_config(&provider_config);
-    let mut external = ExternalSensors::new(current_providers.clone());
     let mut panic_count: u64 = 0;
     let mut last_tick = Instant::now();
 
@@ -456,27 +578,15 @@ fn sensor_loop(
             current_settings = next_settings;
         }
 
-        // Pick up Settings Apply / hot reload between ticks. No UI blocking: the lock
-        // is held only for a cheap clone.
-        let next_providers = clone_provider_config(&provider_config);
-        if next_providers != current_providers {
-            tracing::info!(
-                hwinfo = next_providers.hwinfo,
-                lhm_http = next_providers.lhm_http,
-                lhm_url = %next_providers.lhm_url,
-                "live provider configuration changed"
-            );
-            external.reconfigure(next_providers.clone());
-            current_providers = next_providers;
-        }
-
         let polled = catch_unwind(AssertUnwindSafe(|| sensors.poll()));
 
         match polled {
             Ok(mut snapshot) => {
-                let readings = external.poll();
-                apply_provider_readings(&mut snapshot, &readings, external.source());
-                snapshot.providers = external.statuses();
+                // External providers publish asynchronously: copy the last result
+                // instead of calling HWiNFO/LHM from the 1 Hz sensor thread.
+                let external = clone_external(&external_shared);
+                apply_provider_readings(&mut snapshot, &external.readings, external.source);
+                snapshot.providers = external.statuses;
                 snapshot.provider_updates = clone_provider_updates(&provider_updates);
                 snapshot.pawnio = clone_pawnio_status(&pawnio_status);
                 apply_pawnio_temp(&mut snapshot);
@@ -514,7 +624,10 @@ fn sensor_loop(
     tracing::debug!("sensor thread stopped");
 }
 
-/// Sleep until `deadline` in short slices so shutdown is noticed promptly.
+/// Sleep until `deadline`, parked in one wait instead of 250 ms slices.
+///
+/// `park_timeout` is interruptible: `run_gui` unparks the thread after setting the
+/// shutdown flag, so process exit does not wait for a whole poll interval.
 fn sleep_until(deadline: Instant, shutdown: &AtomicBool) {
     loop {
         if shutdown.load(Ordering::Relaxed) {
@@ -524,7 +637,7 @@ fn sleep_until(deadline: Instant, shutdown: &AtomicBool) {
         if remaining.is_zero() {
             return;
         }
-        thread::sleep(remaining.min(SLEEP_SLICE));
+        thread::park_timeout(remaining);
     }
 }
 
@@ -533,12 +646,16 @@ fn spawn_update_thread(
     provider_config: Arc<Mutex<ProvidersConfig>>,
     provider_updates: Arc<Mutex<Vec<ProviderUpdateStatus>>>,
     shutdown: Arc<AtomicBool>,
-) {
-    let spawn = thread::Builder::new()
+) -> Option<JoinHandle<()>> {
+    match thread::Builder::new()
         .name("oxide-updates".into())
-        .spawn(move || update_loop(provider_config, provider_updates, shutdown));
-    if let Err(err) = spawn {
-        tracing::warn!(%err, "failed to spawn provider update thread; version checks disabled");
+        .spawn(move || update_loop(provider_config, provider_updates, shutdown))
+    {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            tracing::warn!(%err, "failed to spawn provider update thread; version checks disabled");
+            None
+        }
     }
 }
 
@@ -552,13 +669,19 @@ fn update_loop(
     let downloader = HttpDownloader::new();
     let verifier = WindowsVerifier;
     let mut last_config: Option<ProvidersConfig> = None;
-    let mut last_check: Option<std::time::Instant> = None;
+    let mut last_check: Option<Instant> = None;
+    let first_check_at = Instant::now() + UPDATE_STARTUP_DELAY;
 
     while !shutdown.load(Ordering::Relaxed) {
         let config = clone_provider_config(&provider_config);
-        let due = last_check.is_none()
-            || last_config.as_ref() != Some(&config)
-            || last_check.is_some_and(|checked| checked.elapsed() >= UPDATE_CHECK_INTERVAL);
+        let due = match last_check {
+            // Defer the cold-start network work; the UI and sensors get the first
+            // seconds of the process to themselves.
+            None => Instant::now() >= first_check_at,
+            Some(checked) => {
+                last_config.as_ref() != Some(&config) || checked.elapsed() >= UPDATE_CHECK_INTERVAL
+            }
+        };
         if due {
             let installed = InstalledState {
                 lhm: resolve_installed_lhm(
@@ -580,15 +703,12 @@ fn update_loop(
                 *guard = report;
             }
             last_config = Some(config);
-            last_check = Some(std::time::Instant::now());
+            last_check = Some(Instant::now());
         }
 
-        // Wake periodically so Settings Apply and shutdown are noticed promptly.
-        let mut slept = Duration::ZERO;
-        while slept < UPDATE_WAKE_INTERVAL && !shutdown.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_secs(1));
-            slept += Duration::from_secs(1);
-        }
+        // One parked wait instead of 30 one-second sleeps: Settings Apply and
+        // shutdown are still noticed within a few seconds, at 0.2 wakeups/s.
+        thread::park_timeout(UPDATE_POLL_INTERVAL);
     }
     tracing::debug!("provider update thread stopped");
 }
@@ -625,9 +745,9 @@ fn pawnio_loop(
     let mut controller = PawnioController::default();
     let mut install = detect_pawnio_install();
     let mut installed_version = pawnio_installed_version(install.as_ref());
-    let mut last_config = clone_provider_config(&provider_config);
+    let mut last_enabled = provider_pawnio_enabled(&provider_config);
     let initial = PawnioEvent::Initial {
-        enabled: last_config.pawnio,
+        enabled: last_enabled,
         installed: install.is_some(),
     };
     let _ = controller.on(initial);
@@ -654,18 +774,20 @@ fn pawnio_loop(
         None,
     );
 
+    let mut pending_command: Option<PawnioCommand> = None;
+
     while !shutdown.load(Ordering::Relaxed) {
         let mut actions = Vec::new();
 
+        // A command may have arrived while the loop was parked at the bottom.
+        if let Some(command) = pending_command.take() {
+            actions.extend(controller.on(pawnio_event(command)));
+        }
         while let Ok(command) = commands.try_recv() {
-            let event = match command {
-                PawnioCommand::Start => PawnioEvent::StartRequested,
-                PawnioCommand::Stop => PawnioEvent::StopRequested,
-            };
-            actions.extend(controller.on(event));
+            actions.extend(controller.on(pawnio_event(command)));
         }
 
-        let config = clone_provider_config(&provider_config);
+        let enabled = provider_pawnio_enabled(&provider_config);
         let mut installed_now = install.is_some();
         if last_install_check.elapsed() >= Duration::from_secs(60) {
             install = detect_pawnio_install();
@@ -673,12 +795,12 @@ fn pawnio_loop(
             installed_now = install.is_some();
             last_install_check = Instant::now();
         }
-        if config.pawnio != last_config.pawnio || installed_now != controller.installed() {
+        if enabled != last_enabled || installed_now != controller.installed() {
             actions.extend(controller.on(PawnioEvent::ConfigChanged {
-                enabled: config.pawnio,
+                enabled,
                 installed: installed_now,
             }));
-            last_config = config;
+            last_enabled = enabled;
         }
 
         let current_game_mode = game_mode.load(Ordering::Relaxed);
@@ -862,12 +984,31 @@ fn pawnio_loop(
             last_publish = Instant::now();
         }
 
-        thread::sleep(Duration::from_millis(100));
+        // Park until the next command or the state-dependent deadline. `recv_timeout`
+        // wakes immediately for Start/Stop, so the old 100 ms polling loop (10 Hz)
+        // is only needed while the helper is actually starting.
+        let wait = match controller.state() {
+            PawnioState::Starting => PAWNIO_STARTING_INTERVAL,
+            PawnioState::Running => PAWNIO_RUNNING_INTERVAL,
+            _ => PAWNIO_IDLE_INTERVAL,
+        };
+        match commands.recv_timeout(wait) {
+            Ok(command) => pending_command = Some(command),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => thread::park_timeout(wait),
+        }
     }
 
     let _ = controller.on(PawnioEvent::Shutdown);
     stop_pawnio_helper(&mut client, &mut helper);
     tracing::debug!("PawnIO helper manager stopped");
+}
+
+fn pawnio_event(command: PawnioCommand) -> PawnioEvent {
+    match command {
+        PawnioCommand::Start => PawnioEvent::StartRequested,
+        PawnioCommand::Stop => PawnioEvent::StopRequested,
+    }
 }
 
 fn pawnio_installed_version(install: Option<&oxide_pawnio_host::PawnioInstall>) -> Option<String> {

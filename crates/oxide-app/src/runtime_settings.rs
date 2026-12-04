@@ -45,9 +45,10 @@ pub fn publish_settings(handle: &Mutex<SensorSettings>, settings: SensorSettings
 
 /// Cheap content stamp: length plus a 64-bit FNV-1a hash of the bytes.
 ///
-/// `len + mtime` is not enough: NTFS timestamps come from a ~15 ms resolution
-/// clock, so two consecutive saves can look identical. The config file is only
-/// a few KiB, so hashing it once per tick is cheaper than one provider request.
+/// `len + mtime` is not enough on its own: NTFS timestamps come from a ~15 ms
+/// resolution clock, so two consecutive saves can look identical. The metadata
+/// check below avoids the read entirely in the common case; the hash still
+/// guards the rarer "same size and mtime" rewrite.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConfigStamp {
     len: u64,
@@ -68,9 +69,32 @@ impl ConfigStamp {
     }
 }
 
+/// Metadata fingerprint used as a zero-read fast path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileMeta {
+    len: u64,
+    mtime_nanos: u128,
+}
+
+fn read_meta(path: &std::path::Path) -> Option<FileMeta> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    Some(FileMeta {
+        len: meta.len(),
+        mtime_nanos,
+    })
+}
+
 /// Watches `config.toml` and publishes `[general]` changes.
 pub struct GeneralPublisher {
     path: PathBuf,
+    /// Metadata of the last file that was actually read.
+    meta: Option<FileMeta>,
     stamp: Option<ConfigStamp>,
     /// Stamp of the bytes that failed to parse, so the failure is logged once.
     failed: Option<ConfigStamp>,
@@ -80,34 +104,54 @@ impl GeneralPublisher {
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
+            meta: None,
             stamp: None,
             failed: None,
         }
     }
 
-    /// Re-read the file when its content changed and publish the new settings.
+    /// Re-read the file when it changed and publish the new settings.
     ///
     /// Returns the published snapshot, or `None` when nothing changed or the
     /// file is currently missing/unreadable/being written.
     pub fn poll(&mut self, handle: &Mutex<SensorSettings>) -> Option<SensorSettings> {
+        let Some(meta) = read_meta(&self.path) else {
+            if self.meta.take().is_some() {
+                // The UI rewrites the file with an atomic replace; a short window
+                // with no file is normal, so keep the last accepted content.
+                tracing::debug!(path = %self.path.display(), "config.toml is unreadable");
+            }
+            return None;
+        };
+
+        // Fast path: length + mtime unchanged -> zero file reads. This is the
+        // normal 1 Hz case; the UI writes only on Settings Apply.
+        if self.meta == Some(meta) {
+            return None;
+        }
+
         let bytes = match std::fs::read(&self.path) {
             Ok(bytes) => bytes,
             Err(err) => {
                 if self.stamp.is_some() {
-                    // The UI rewrites the file with an atomic replace; a short
-                    // window with no file is normal, so keep the last stamp.
                     tracing::debug!(path = %self.path.display(), %err, "config.toml is unreadable");
                 }
                 return None;
             }
         };
 
+        // Remember the metadata even if parsing fails: an unchanged invalid file
+        // must not be re-read on every tick.
+        self.meta = Some(meta);
         let stamp = ConfigStamp::of(&bytes);
         if self.stamp == Some(stamp) {
             return None;
         }
 
-        let config = match Config::load_from_path(&self.path) {
+        let config = match std::str::from_utf8(&bytes)
+            .map_err(|err| format!("invalid UTF-8: {err}"))
+            .and_then(|text| Config::from_toml_str(text).map_err(|err| err.to_string()))
+        {
             Ok(config) => config,
             Err(err) => {
                 if self.failed != Some(stamp) {
@@ -190,6 +234,23 @@ mod tests {
         let published = publisher.poll(&handle).expect("change detected");
         assert_eq!(published.disk_index(), Some(2));
         assert_eq!(clone_settings(&handle).disk_index(), Some(2));
+        assert!(publisher.poll(&handle).is_none());
+    }
+
+    #[test]
+    fn rewriting_identical_content_does_not_republish() {
+        let dir = TempDir::new();
+        let path = dir.file();
+        save(&path, Some(1));
+
+        let handle = Arc::new(Mutex::new(SensorSettings::default()));
+        let mut publisher = GeneralPublisher::new(path.clone());
+        publisher.poll(&handle).expect("initial read");
+
+        // Same bytes (e.g. a touch or a redundant Settings save): metadata may
+        // change, but the content hash must suppress a second publish.
+        let bytes = std::fs::read(&path).expect("read config");
+        std::fs::write(&path, bytes).expect("rewrite config");
         assert!(publisher.poll(&handle).is_none());
     }
 

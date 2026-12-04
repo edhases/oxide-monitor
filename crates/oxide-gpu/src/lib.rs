@@ -24,7 +24,7 @@ mod merge;
 mod nvml_gpu;
 mod pdh_gpu;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use oxide_core::{GpuSample, GpuVendor, TempSource};
 
@@ -41,6 +41,10 @@ const DEFAULT_GPU_POLL_INTERVAL_MS: u64 = 3_000;
 const MIN_POLL_INTERVAL_MS: u64 = 250;
 const MAX_POLL_INTERVAL_MS: u64 = 60_000;
 
+/// DXGI adapter enumeration is stable for seconds at a time; re-enumerating it
+/// every 1 Hz tick costs a COM factory, adapter names and UTF-16 decoding.
+const ADAPTER_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+
 /// Samples every GPU adapter and merges vendor data into a per-adapter list.
 pub struct GpuSampler {
     poll_interval: Duration,
@@ -48,6 +52,8 @@ pub struct GpuSampler {
     nvidia: NvmlBackend,
     amd: AdlxBackend,
     intel: IntelBackend,
+    /// Cached DXGI inventory; refreshed every [`ADAPTER_REFRESH_INTERVAL`].
+    adapters: Option<(Instant, Vec<dxgi::AdapterInfo>)>,
 }
 
 impl Default for GpuSampler {
@@ -72,6 +78,7 @@ impl GpuSampler {
             nvidia: NvmlBackend::new(),
             amd: AdlxBackend::new(),
             intel: IntelBackend::new(),
+            adapters: None,
         }
     }
 
@@ -79,7 +86,17 @@ impl GpuSampler {
     ///
     /// Never fails: an empty list means neither DXGI nor NVML saw a GPU.
     pub fn poll_all(&mut self) -> Vec<GpuSample> {
-        let adapters = dxgi::enumerate();
+        let now = Instant::now();
+        if self.adapters.as_ref().is_none_or(|(sampled_at, _)| {
+            now.duration_since(*sampled_at) >= ADAPTER_REFRESH_INTERVAL
+        }) {
+            self.adapters = Some((now, dxgi::enumerate()));
+        }
+        let adapters = self
+            .adapters
+            .as_ref()
+            .map(|(_, adapters)| adapters.as_slice())
+            .unwrap_or(&[]);
         let usage_by_luid = self.engines.poll();
 
         // Probe NVML immediately when PDH shows real work; otherwise only once
@@ -147,7 +164,7 @@ impl GpuSampler {
             Vec::new()
         };
 
-        merge::build_samples(&adapters, &usage_by_luid, &nvidia, &amd, &intel)
+        merge::build_samples(adapters, &usage_by_luid, &nvidia, &amd, &intel)
     }
 
     /// Primary GPU for the single-GPU widget.
